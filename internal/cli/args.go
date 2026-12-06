@@ -25,6 +25,7 @@ const (
 	CommandExport Command = "export"
 	CommandCache  Command = "cache"
 	CommandHelp   Command = "help"
+	CommandUpdate Command = "update"
 )
 
 // Format is the output format for reports and summaries.
@@ -99,6 +100,12 @@ type Options struct {
 	// FindingsFailedOnly (the default) or FindingsAllJobs.
 	Findings FindingsScope
 
+	// Update flags. Target is the explicit version for `update --target`;
+	// when empty, `update` resolves the latest published version. Latest is
+	// the `--latest` shortcut that is equivalent to a bare `update`.
+	Target string
+	Latest bool
+
 	// seen records the flags given explicitly, so per-command validation can
 	// tell "not specified" from "specified with a zero value".
 	seen map[string]bool
@@ -124,6 +131,7 @@ var boolFlags = map[string]bool{
 	"verbose":  true,
 	"help":     true,
 	"version":  true,
+	"latest":   true,
 }
 
 var valueFlags = map[string]bool{
@@ -139,6 +147,7 @@ var valueFlags = map[string]bool{
 	"attempt":       true,
 	"format":        true,
 	"out":           true,
+	"target":        true,
 	"output":        true,
 	"timeout":       true,
 	"cache-dir":     true,
@@ -159,6 +168,7 @@ var commands = map[string]bool{
 	"export": true,
 	"cache":  true,
 	"help":   true,
+	"update": true,
 }
 
 // ParseArgs parses command-line arguments. Flags and positionals may be
@@ -288,6 +298,7 @@ var commandOnlyFlags = []struct {
 	{"job", []Command{CommandLogs, CommandExport, CommandJob}},
 	{"grep", []Command{CommandLogs}},
 	{"context", []Command{CommandLogs}},
+	{"latest", []Command{CommandUpdate}},
 	{"limit", []Command{CommandLogs}},
 	{"stdout", []Command{CommandLogs}},
 	{"out", []Command{CommandExport}},
@@ -296,6 +307,7 @@ var commandOnlyFlags = []struct {
 	{"findings", []Command{CommandShow, CommandJob, CommandExport}},
 	{"max-size", []Command{CommandCache}},
 	{"max-age", []Command{CommandCache}},
+	{"target", []Command{CommandUpdate}},
 }
 
 // validateFlags rejects command-specific flags given to a command that cannot
@@ -345,6 +357,8 @@ func setBool(opt *Options, name string, v bool) error {
 		opt.Help = v
 	case "version":
 		opt.ShowVer = v
+	case "latest":
+		opt.Latest = v
 	default:
 		return fmt.Errorf("unknown flag --%s", name)
 	}
@@ -392,6 +406,11 @@ func setValue(opt *Options, name, val string) error {
 		opt.Format = Format(strings.ToLower(val))
 	case "out", "output":
 		opt.Out = val
+	case "target":
+		// A target is a version identifier; accept it as given and let the
+		// update checker validate it against the proxy. Empty is caught by the
+		// flag-value guard, not here.
+		opt.Target = val
 	case "findings":
 		v := strings.ToLower(val)
 		if v != string(FindingsAllJobs) && v != string(FindingsFailedOnly) {
@@ -438,6 +457,40 @@ func setValue(opt *Options, name, val string) error {
 		return fmt.Errorf("unknown flag --%s", name)
 	}
 	return nil
+}
+
+// isValidVersionArg reports whether s looks like a Go module version: an
+// optional "v" prefix followed by digits and dots (e.g. "v0.1.0", "0.2.0",
+// "v1.2.3-rc.1"). It is deliberately permissive: the proxy is the authority
+// on what a valid version is, and a wrong version fails cleanly there.
+func isValidVersionArg(s string) bool {
+	if s == "" {
+		return false
+	}
+	rest := s
+	if strings.HasPrefix(rest, "v") {
+		rest = rest[1:]
+	}
+	if rest == "" {
+		return false
+	}
+	// The core must begin with a digit; the remainder may carry semver
+	// pre-release/build suffixes.
+	if rest[0] < '0' || rest[0] > '9' {
+		return false
+	}
+	for i := 0; i < len(rest); i++ {
+		r := rest[i]
+		switch {
+		case r == '.' || r == '-' || r == '+':
+		case r >= '0' && r <= '9':
+		case r >= 'a' && r <= 'z':
+		case r >= 'A' && r <= 'Z':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func parseDuration(v string) (time.Duration, error) {
@@ -511,6 +564,28 @@ func (o *Options) normalize() error {
 	case CommandHelp:
 		// `rnv help` (optionally `rnv help <cmd>`) prints usage; a trailing
 		// command word is accepted but not validated, mirroring `git help`.
+	case CommandUpdate:
+		// `rnv update [version]` — an explicit positional version is equivalent
+		// to `--target <version>`. At most one positional is accepted.
+		if len(pos) > 1 {
+			return fmt.Errorf("update takes at most one version argument")
+		}
+		if len(pos) == 1 {
+			if o.Target != "" {
+				return fmt.Errorf("version given twice (argument and --target)")
+			}
+			if !isValidVersionArg(pos[0]) {
+				return fmt.Errorf("invalid version %q (expected e.g. v0.1.0 or 0.2.0)", pos[0])
+			}
+			o.Target = pos[0]
+		}
+		if o.Target != "" && o.Latest {
+			return fmt.Errorf("--target and --latest are mutually exclusive")
+		}
+		// A --target value is validated too, not just a positional version.
+		if o.Target != "" && !isValidVersionArg(o.Target) {
+			return fmt.Errorf("invalid version %q (expected e.g. v0.1.0 or 0.2.0)", o.Target)
+		}
 	case CommandCache:
 		if len(pos) > 1 {
 			return fmt.Errorf("cache takes at most one action (info, clear or prune)")
@@ -571,6 +646,7 @@ Usage:
   rnv logs [flags]            Print retrieved job logs
   rnv export [flags]          Write a complete report directory
   rnv cache [info|clear]      Inspect or clear the local cache
+  rnv update [version]        Update rnv itself (latest published by default)
   rnv help                    Print this help text
 
 Examples:
@@ -581,6 +657,9 @@ Examples:
   rnv logs --grep "error|timeout"       Search every log for either word
   rnv export -o /tmp/ci --format llm    Save a report and print it as LLM evidence
   rnv cache prune --max-age 168h        Drop runs untouched for a week
+  rnv update                              Update to the latest published version
+  rnv update v0.1.0                       Update to a specific version
+  rnv update --check                      Report if an update is available
 
 Selection:
   --repo owner/name      Repository override (default: detected from git)
@@ -619,6 +698,10 @@ Cache:
   rnv cache prune        Evict oldest runs and drop orphaned log bodies
   --max-size <bytes>     Reduce the cache to this size, oldest first
   --max-age <duration>   Remove runs not touched for this long, e.g. 168h
+
+Update:
+  --target <version>     Install a specific version instead of the latest
+  --latest               Explicit: install the latest published version
 
 Network:
   --timeout <duration>   Overall deadline for the whole command, e.g. 90s or 10m

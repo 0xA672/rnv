@@ -32,6 +32,8 @@ rnv --version
 rnv --help
 ```
 
+Later, keep it current with `rnv update` (see [Updating](#updating)).
+
 ### Your first run
 
 ```bash
@@ -64,6 +66,28 @@ Other options:
 Dependencies: `git` is required for run discovery (it resolves the current branch/commit).
 `gh` is optional — only used as a last-resort token source. Public repos work with no
 token at all.
+
+---
+
+## Updating
+
+`rnv update` upgrades the binary in place. It resolves versions from the public
+Go module proxy and applies the change with `go install`, so no release assets
+are needed.
+
+```bash
+rnv update            # install the latest published version
+rnv update v0.2.0     # install a specific version
+rnv update --check    # report whether an update is available (no install)
+```
+
+- Requires `go` on PATH. The running process keeps the old version until the
+  next `rnv` is started; the command prints the new version once done.
+- A binary that was not produced by `go install` cannot be replaced safely, so
+  `rnv update` prints the exact `go install` command to run instead.
+- `--check` never touches the binary: it exits `0` and prints whether an update
+  is available, which makes it the agent-friendly form.
+- `--target` accepts a `v` prefix or none (`v0.2.0` and `0.2.0` both work).
 
 ---
 
@@ -419,6 +443,11 @@ The hot paths are streaming scans, and they are built to stay that way:
 A successfully retrieved failed CI run exits `0`. Use `--check` to exit `1` when the CI
 conclusion is unsuccessful. Retrieval incompleteness (6) is reported ahead of `--check`.
 
+- `rnv update` self-installs from the public Go module proxy via `go install`,
+  so it is only trustworthy when the proxy is reachable and the module is
+  published; `--check` lets an agent verify an available version before
+  installing it.
+
 ---
 
 ## Security
@@ -431,6 +460,9 @@ conclusion is unsuccessful. Retrieval incompleteness (6) is reported ahead of `-
 - Tokens are not printed and not included in reports; diagnostics avoid leaking private
   repository details beyond the repository you asked about.
 - Exported logs may contain secrets echoed by CI. Treat report directories as sensitive.
+- `rnv update` replaces the binary from the public module proxy; it inherits `go install`
+  trust (proxy + module signing is out of scope). Verify the version with `rnv update
+  --check` or a specific `--target` before installing.
 
 ---
 
@@ -447,6 +479,7 @@ conclusion is unsuccessful. Retrieval incompleteness (6) is reported ahead of `-
 | `internal/archive` | defensive ZIP reading |
 | `internal/inspection` | grep/context filtering, heuristic error extraction |
 | `internal/report` | terminal, JSON, Markdown and LLM output, export |
+| `internal/update` | self-update: version resolution via the module proxy, in-place `go install` |
 | `internal/cache` | deterministic local cache |
 | `internal/fsutil` | atomic writes, directory statistics |
 

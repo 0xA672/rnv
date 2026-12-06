@@ -145,6 +145,25 @@ rnv --failed --check        # exit 1 if latest failed run actually failed (alway
 Combined with `--check`, an agent can branch: `0` = pass, `1` = fail,
 `3` = auth, `4` = run unavailable, `5` = network/API, `6` = incomplete retrieval.
 
+## Self-update
+
+`rnv update` updates the binary in place via `go install`, so no release assets
+are needed — it resolves versions from the public Go module proxy.
+
+```bash
+rnv update            # install the latest published version
+rnv update v0.2.0     # install a specific version
+rnv update --check    # report whether an update is available (no install)
+```
+
+- Requires `go` on PATH and a binary that was itself installed with
+  `go install`. A hand-built binary in a random directory is not safe to
+  overwrite, so `rnv update` falls back to printing the exact `go install`
+  command to run instead.
+- The running process keeps the old version until you start a new `rnv`.
+- `--check` is the agent-friendly form: exit `0` and print whether an update is
+  available, without touching the binary.
+
 ## Caching
 
 `rnv` caches downloaded logs + metadata under `~/.cache/rnv` (override with
