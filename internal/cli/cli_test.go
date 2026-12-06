@@ -587,6 +587,29 @@ func TestUsageErrors(t *testing.T) {
 	}
 }
 
+// `rnv help` (and `rnv help <cmd>`) must print usage and exit 0, not fall
+// through to a "invalid run ID" parse error. A genuine typo still errors.
+func TestHelpCommand(t *testing.T) {
+	e := newTestEnv(t)
+	for _, args := range [][]string{{"help"}, {"help", "jobs"}} {
+		code, out, errOut := e.run(args...)
+		if code != ExitOK {
+			t.Fatalf("%v: exit = %d, want %d (stderr %s)", args, code, ExitOK, errOut)
+		}
+		if !strings.Contains(out, "Usage:") {
+			t.Fatalf("%v: output missing usage text:\n%s", args, out)
+		}
+	}
+	// A non-numeric first argument is still an invalid run ID, not help.
+	code, _, errOut := e.run("zzz")
+	if code != ExitUsage {
+		t.Fatalf("run(\"zzz\"): exit = %d, want %d (stderr %s)", code, ExitUsage, errOut)
+	}
+	if !strings.Contains(errOut, "invalid run ID") {
+		t.Fatalf("run(\"zzz\"): stderr missing 'invalid run ID': %s", errOut)
+	}
+}
+
 // Without a token the API allows 60 requests an hour, which otherwise surfaces
 // as a rate-limit (network) failure; the real cause must be stated.
 func TestUnauthenticatedRunWarns(t *testing.T) {

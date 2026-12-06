@@ -24,6 +24,7 @@ const (
 	CommandLogs   Command = "logs"
 	CommandExport Command = "export"
 	CommandCache  Command = "cache"
+	CommandHelp   Command = "help"
 )
 
 // Format is the output format for reports and summaries.
@@ -157,6 +158,7 @@ var commands = map[string]bool{
 	"logs":   true,
 	"export": true,
 	"cache":  true,
+	"help":   true,
 }
 
 // ParseArgs parses command-line arguments. Flags and positionals may be
@@ -477,7 +479,10 @@ func (o *Options) normalize() error {
 			}
 			id, err := strconv.ParseInt(pos[0], 10, 64)
 			if err != nil || id <= 0 {
-				return fmt.Errorf("invalid run ID %q (expected a positive number)", pos[0])
+				// A non-numeric first argument is almost always the user typing a
+				// command word (e.g. `rnv help` or `rnv h`) without a run ID, or an
+				// unknown subcommand. Point at --help instead of a raw parse error.
+				return fmt.Errorf("invalid run ID %q (expected a positive number); run `rnv --help` for usage", pos[0])
 			}
 			o.RunID = id
 			pos = pos[1:]
@@ -503,6 +508,9 @@ func (o *Options) normalize() error {
 		if len(pos) > 0 {
 			return fmt.Errorf("unexpected argument %q", pos[0])
 		}
+	case CommandHelp:
+		// `rnv help` (optionally `rnv help <cmd>`) prints usage; a trailing
+		// command word is accepted but not validated, mirroring `git help`.
 	case CommandCache:
 		if len(pos) > 1 {
 			return fmt.Errorf("cache takes at most one action (info, clear or prune)")
@@ -563,6 +571,7 @@ Usage:
   rnv logs [flags]            Print retrieved job logs
   rnv export [flags]          Write a complete report directory
   rnv cache [info|clear]      Inspect or clear the local cache
+  rnv help                    Print this help text
 
 Examples:
   rnv                                   Summarize the latest run on this branch

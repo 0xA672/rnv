@@ -89,7 +89,7 @@ func (a *App) RunContext(ctx context.Context, args []string) int {
 		a.errorf("run `rnv --help` for usage")
 		return ExitUsage
 	}
-	if opt.Help {
+	if opt.Help || opt.Command == CommandHelp {
 		fmt.Fprint(a.Stdout, Usage())
 		return ExitOK
 	}
