@@ -337,6 +337,12 @@ type LogRecord struct {
 	// without a second pass over the log. Absent in records written before the
 	// index existed, and for a log that was never indexed.
 	LineIndex []inspection.LineIndexEntry `json:"line_index,omitempty"`
+	// LineIndexHash fingerprints LineIndex together with the body it describes
+	// (size, first and last window bytes, every entry). A scan verifies it before
+	// trusting any entry, so a torn or stale record falls back to a counting
+	// split instead of reporting wrong line numbers. Absent in records written
+	// before the fingerprint existed.
+	LineIndexHash uint64 `json:"line_index_hash,omitempty"`
 }
 
 // LogDir is the directory holding cached job logs and records.
@@ -380,6 +386,29 @@ func (s *Store) SaveLogRecord(repo github.Repo, runID int64, attempt int, rec Lo
 // OpenLog opens a cached log for streaming. The caller must close it.
 func (s *Store) OpenLog(repo github.Repo, runID int64, attempt int, jobID int64) (io.ReadCloser, error) {
 	return os.Open(s.LogPath(repo, runID, attempt, jobID))
+}
+
+// SaveLineIndex records the sparse line index (and its fingerprint) that a scan
+// established for an already-cached log, so later scans of that log skip the
+// counting pass. It is a read-modify-write of the record: a missing record is
+// not an error (a concurrent prune may have removed it), and entries are only
+// attached when the record still describes a body of exactly size bytes and
+// carries no index yet, so a re-download between the scan and this call cannot
+// leave an index pointing at stale bytes.
+func (s *Store) SaveLineIndex(repo github.Repo, runID int64, attempt int, jobID, size int64, index []inspection.LineIndexEntry, hash uint64) error {
+	if jobID == 0 || len(index) == 0 {
+		return nil
+	}
+	rec, ok, err := s.LoadLogRecord(repo, runID, attempt, jobID)
+	if err != nil {
+		return err
+	}
+	if !ok || rec.Bytes != size || len(rec.LineIndex) > 0 {
+		return nil
+	}
+	rec.LineIndex = index
+	rec.LineIndexHash = hash
+	return s.SaveLogRecord(repo, runID, attempt, rec)
 }
 
 // LoadLogRecord reads only the cached log record, leaving the log body on

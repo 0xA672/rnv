@@ -47,11 +47,49 @@ func (a *App) cmdLogs(ctx context.Context, opt Options, client *github.Client, s
 		}
 	}()
 
-	res, err := a.retrieve(ctx, opt, client, store, resolved, selected)
-	if err != nil {
-		return a.fail(err)
+	// A chunked scan that has to count an un-indexed log records what it learned,
+	// so the next scan of that log skips the counting pass. It must be installed
+	// before scanning starts, because the grep path scans while downloads are
+	// still in flight. The cache record is one file per job, so concurrent job
+	// scans serialize here rather than racing on read-modify-write.
+	run := resolved.Selection.Run
+	attempt := run.Attempt
+	if attempt <= 0 {
+		attempt = 1
 	}
-	if err := a.printJobLogs(ctx, opt, res.Jobs); err != nil {
+	var indexMu sync.Mutex
+	a.persistLineIndex = func(jobID, size int64, index []inspection.LineIndexEntry, hash uint64) {
+		indexMu.Lock()
+		defer indexMu.Unlock()
+		if err := store.SaveLineIndex(resolved.Repo, run.ID, attempt, jobID, size, index, hash); err != nil {
+			a.debugf("could not cache line index for job %d: %v", jobID, err)
+		}
+	}
+
+	retrOpt := retrieval.Options{
+		Concurrency: opt.Concurrency,
+		Refresh:     opt.Refresh,
+		MaxLogBytes: opt.MaxLogBytes,
+		Logf:        func(format string, args ...any) { a.debugf(format, args...) },
+	}
+	var res *retrieval.Result
+	if opt.GrepRe != nil && len(selected) > 1 {
+		// With several jobs a scan needs only the finished log, so each job is
+		// scanned as it lands while the remaining logs keep downloading:
+		// wall-clock becomes max(download, scan) instead of their sum. A single
+		// job has nothing to overlap, so it keeps the established path.
+		res, err = a.printMatchesWhileFetching(ctx, matchOptions(opt), opt, selected,
+			func(onResult func(retrieval.JobResult)) (*retrieval.Result, error) {
+				retrOpt.OnResult = onResult
+				return retrieval.Fetch(ctx, client, store, resolved.Repo, run, selected, retrOpt)
+			})
+	} else {
+		res, err = a.retrieve(ctx, opt, client, store, resolved, selected)
+		if err == nil {
+			err = a.printJobLogs(ctx, opt, res.Jobs)
+		}
+	}
+	if err != nil {
 		return a.fail(err)
 	}
 	if c := a.checkIncomplete(res); c != ExitOK {
@@ -91,13 +129,245 @@ func (a *App) printJobLogs(ctx context.Context, opt Options, results []retrieval
 	return a.printMatchLogs(ctx, opt, results)
 }
 
-// printRawLogs streams whole logs serially: one job's output is unbounded, so it
-// is emitted as it is scanned rather than buffered.
+// matchSlot tracks one job in the pipelined grep: the download's result, the
+// scan worker started for it, and the notes to print after its body.
+type matchSlot struct {
+	ready chan struct{}
+	res   retrieval.JobResult
+
+	started bool
+	pr      *io.PipeReader
+	done    chan struct{}
+	cancel  context.CancelFunc
+	notes   []string
+	err     error
+}
+
+// printMatchesWhileFetching renders grep matches while the remaining logs are
+// still downloading.
+//
+// fetch calls onResult as each job's log lands (retrieval.OnResult's contract).
+// A scan worker is started for any job that is already available and ahead of the
+// printing position — at most workers-1 of them, so a slot is always free for the
+// job the printer is waiting on, which is what rules out a drain/slot deadlock —
+// and the printer then walks the jobs in order. Output is byte-identical to
+// scanning after the fact: job order, header and separator rules, and each job's
+// notes after its body.
+func (a *App) printMatchesWhileFetching(ctx context.Context, fopt inspection.FilterOptions, opt Options, jobs []github.Job, fetch func(func(retrieval.JobResult)) (*retrieval.Result, error)) (*retrieval.Result, error) {
+	slots := make([]matchSlot, len(jobs))
+	byID := make(map[int64]int, len(jobs))
+	for i := range slots {
+		slots[i].ready = make(chan struct{})
+		byID[jobs[i].ID] = i
+	}
+	var (
+		mu          sync.Mutex
+		resolved    int
+		retrievable int
+	)
+	notify := make(chan struct{}, 1)
+	onResult := func(res retrieval.JobResult) {
+		i, ok := byID[res.Job.ID]
+		if !ok {
+			return
+		}
+		mu.Lock()
+		slots[i].res = res
+		resolved++
+		if res.State.Retrieved() {
+			retrievable++
+		}
+		mu.Unlock()
+		close(slots[i].ready)
+		select {
+		case notify <- struct{}{}:
+		default:
+		}
+	}
+
+	fetchCtx, cancelFetch := context.WithCancel(ctx)
+	defer cancelFetch()
+	type fetchOut struct {
+		res *retrieval.Result
+		err error
+	}
+	outc := make(chan fetchOut, 1)
+	go func() {
+		res, err := fetch(onResult)
+		outc <- fetchOut{res: res, err: err}
+	}()
+
+	workers := logWorkers(opt.Concurrency)
+	ahead := workers - 1
+	if ahead < 1 {
+		ahead = 1
+	}
+	var (
+		wg       sync.WaitGroup
+		inflight int
+	)
+	start := func(i int) {
+		s := &slots[i]
+		pr, pw := io.Pipe()
+		scanCtx, cancel := context.WithCancel(fetchCtx)
+		s.pr, s.done, s.cancel = pr, make(chan struct{}), cancel
+		s.started = true
+		inflight++
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer close(s.done)
+			bw := bufio.NewWriterSize(pw, 64<<10)
+			notes, err := a.writeMatchesForJob(scanCtx, fopt, opt, s.res, bw)
+			if err == nil {
+				err = bw.Flush()
+			}
+			s.notes, s.err = notes, err
+			pw.CloseWithError(err)
+		}()
+	}
+	isReady := func(i int) bool {
+		select {
+		case <-slots[i].ready:
+			return true
+		default:
+			return false
+		}
+	}
+	// prefetch starts scans for jobs that have landed but are not due yet, in job
+	// order, staying one slot short of the cap so the printer never waits on a
+	// slot it cannot get.
+	prefetch := func(from int) {
+		for j := from; j < len(slots) && inflight < ahead; j++ {
+			if slots[j].started || !isReady(j) || !slots[j].res.State.Retrieved() {
+				continue
+			}
+			start(j)
+		}
+	}
+	// decideMultiple answers "is more than one job printed?" — which decides the
+	// per-job headers — as early as it is knowable: a second retrievable log
+	// settles it, otherwise every download must have landed.
+	decideMultiple := func() (bool, bool) {
+		for {
+			mu.Lock()
+			r, n := resolved, retrievable
+			mu.Unlock()
+			if n >= 2 {
+				return true, true
+			}
+			if r >= len(slots) {
+				return n > 1, true
+			}
+			select {
+			case <-notify:
+			case <-ctx.Done():
+				return false, false
+			}
+		}
+	}
+
+	var (
+		multiple      bool
+		multipleKnown bool
+		aborted       bool
+		writeFailed   bool
+	)
+	for i := range slots {
+		if aborted {
+			break
+		}
+		s := &slots[i]
+		// Wait for this job's log. Downloads for later jobs keep running.
+		select {
+		case <-s.ready:
+		case <-ctx.Done():
+			aborted = true
+		}
+		if aborted {
+			break
+		}
+		prefetch(i + 1)
+		if !multipleKnown {
+			var ok bool
+			multiple, ok = decideMultiple()
+			if !ok {
+				aborted = true
+				break
+			}
+			multipleKnown = true
+		}
+		if a.noteUnavailable(s.res) {
+			continue
+		}
+		if !s.started {
+			start(i)
+		}
+		if multiple {
+			fmt.Fprintf(a.Stdout, "===== job: %s (%s) =====\n", report.OneLine(s.res.Job.Name), s.res.Job.Conclusion)
+		}
+		var copyErr error
+		if _, err := io.Copy(a.Stdout, s.pr); err != nil {
+			copyErr = err
+			// Release every worker still blocked on a pipe nobody will read.
+			for j := i; j < len(slots); j++ {
+				if slots[j].pr != nil {
+					slots[j].pr.CloseWithError(err)
+				}
+			}
+		} else if multiple {
+			fmt.Fprintln(a.Stdout)
+		}
+		<-s.done
+		inflight--
+		switch {
+		case isCtxErr(s.err) || isCtxErr(copyErr):
+			aborted = true
+		case copyErr != nil && (s.err == nil || !errors.Is(copyErr, s.err)):
+			// The failure was this side's write, not the worker's read.
+			if !writeFailed {
+				writeFailed = true
+				a.errorf("rnv: cannot write log for %s", report.OneLine(s.res.Job.Name))
+			}
+			aborted = true
+		case errors.Is(s.err, errWriteFailed):
+			if !writeFailed {
+				writeFailed = true
+				a.errorf("rnv: cannot write log for %s", report.OneLine(s.res.Job.Name))
+			}
+			aborted = true
+		}
+		if !aborted {
+			for _, note := range s.notes {
+				a.errorf("%s", note)
+			}
+		}
+	}
+	cancelFetch()
+	wg.Wait()
+	fo := <-outc
+	if fo.err != nil {
+		return nil, fo.err
+	}
+	return fo.res, nil
+}
+
+// noteUnavailable reports an unretrieved job log on stderr and says whether the
+// job must be skipped. Every rendering path goes through it, so the wording and
+// the decision to skip cannot drift between the serial, buffered and streaming
+// paths.
+func (a *App) noteUnavailable(res retrieval.JobResult) bool {
+	if res.State.Retrieved() {
+		return false
+	}
+	a.errorf("rnv: %s: log %s — %s", report.OneLine(res.Job.Name), res.State, res.Reason)
+	return true
+}
+
 func (a *App) printRawLogs(ctx context.Context, opt Options, results []retrieval.JobResult) error {
 	multiple := len(results) > 1
 	for _, res := range results {
-		if !res.State.Retrieved() {
-			a.errorf("rnv: %s: log %s — %s", report.OneLine(res.Job.Name), res.State, res.Reason)
+		if a.noteUnavailable(res) {
 			continue
 		}
 		if multiple {
@@ -134,7 +404,15 @@ func matchOptions(opt Options) inspection.FilterOptions {
 // drains in job order: wall-clock drops with the core count while memory stays
 // bounded by the pipe size.
 func (a *App) printMatchLogs(ctx context.Context, opt Options, results []retrieval.JobResult) error {
-	multiple := len(results) > 1
+	// Only logs that exist can be scanned; counting unavailable ones would send a
+	// single real log down a parallel path that has nothing to parallelise.
+	retrieved := 0
+	for _, res := range results {
+		if res.State.Retrieved() {
+			retrieved++
+		}
+	}
+	multiple := retrieved > 1
 	fopt := matchOptions(opt)
 	if multiple {
 		if opt.Limit > 0 {
@@ -143,8 +421,7 @@ func (a *App) printMatchLogs(ctx context.Context, opt Options, results []retriev
 		return a.printMatchLogsStreaming(ctx, fopt, opt, results)
 	}
 	for _, res := range results {
-		if !res.State.Retrieved() {
-			a.errorf("rnv: %s: log %s — %s", report.OneLine(res.Job.Name), res.State, res.Reason)
+		if a.noteUnavailable(res) {
 			continue
 		}
 		notes, writeErr := a.writeMatchesForJob(ctx, fopt, opt, res, a.Stdout)
@@ -190,7 +467,9 @@ func (a *App) printMatchLogsParallel(ctx context.Context, fopt inspection.Filter
 			defer func() { <-sem }()
 			var b strings.Builder
 			// A strings.Builder cannot fail, so the write error is irrelevant here.
-			out[i].notes, _ = a.writeMatchesTo(ctx, fopt, opt, res, &b)
+			// writeMatchesForJob, not writeMatchesTo, so one big log among several
+			// jobs still uses intra-log chunking.
+			out[i].notes, _ = a.writeMatchesForJob(ctx, fopt, opt, res, &b)
 			out[i].body = b.String()
 		}(i, res)
 	}
@@ -202,8 +481,7 @@ func (a *App) printMatchLogsParallel(ctx context.Context, fopt inspection.Filter
 	}
 
 	for i, res := range results {
-		if !res.State.Retrieved() {
-			a.errorf("rnv: %s: log %s — %s", report.OneLine(res.Job.Name), res.State, res.Reason)
+		if a.noteUnavailable(res) {
 			continue
 		}
 		fmt.Fprintf(a.Stdout, "===== job: %s (%s) =====\n", report.OneLine(res.Job.Name), res.Job.Conclusion)
@@ -256,7 +534,11 @@ func (a *App) printMatchLogsStreaming(ctx context.Context, fopt inspection.Filte
 			defer func() { <-sem }()
 			s := &streams[i]
 			bw := bufio.NewWriterSize(s.pw, 64<<10)
-			notes, writeErr := a.writeMatchesTo(ctx, fopt, opt, res, bw)
+			// writeMatchesForJob so a single huge log is still split across cores
+			// here; the chunked path gates itself on size, --limit and --context.
+			// Nested pipes stay bounded: a job worker drains its section pipes
+			// before writing to its own.
+			notes, writeErr := a.writeMatchesForJob(ctx, fopt, opt, res, bw)
 			if writeErr == nil {
 				writeErr = bw.Flush()
 			}
@@ -269,8 +551,7 @@ func (a *App) printMatchLogsStreaming(ctx context.Context, fopt inspection.Filte
 
 	aborted := false
 	for i, res := range results {
-		if !res.State.Retrieved() {
-			a.errorf("rnv: %s: log %s — %s", report.OneLine(res.Job.Name), res.State, res.Reason)
+		if a.noteUnavailable(res) {
 			continue
 		}
 		s := &streams[i]
@@ -482,7 +763,14 @@ func (a *App) writeMatchesTo(ctx context.Context, fopt inspection.FilterOptions,
 	default:
 		return []string{fmt.Sprintf("rnv: cannot read log for %s: %v", job, err)}, nil
 	}
-	return matchNotes(opt, res, job, stats, printed, truncated), writeErr
+	if writeErr != nil {
+		// The scan stopped where the write failed, so every count in stats
+		// describes a prefix of the log, not the log. Emitting "no matches" or a
+		// truncation count from it would claim something about a search that did
+		// not happen; the caller's write-failure note is the honest summary.
+		return nil, writeErr
+	}
+	return matchNotes(opt, res, job, stats, printed, truncated), nil
 }
 
 // matchNotes builds the stderr notes for one job's matches. Both the serial and
@@ -539,13 +827,22 @@ func (a *App) writeMatchesForJob(ctx context.Context, fopt inspection.FilterOpti
 // Each worker renders into its own bounded pipe, so a match-dense section blocks
 // its writer instead of buffering the whole log, while a sparse one — the case
 // this exists for — runs to completion and waits to be drained.
+//
+// The protocol is a named state machine (see sectionState below): workers only
+// publish (stats, err) through their done channel and never touch w, while the
+// drainer owns every pipe read and decides, per section, whether a separator is
+// due, whether the failure was the worker's or its own, and whether the whole
+// fan-out must be aborted. Byte-identical output with the serial path is the
+// contract this structure protects.
 func (a *App) writeMatchesChunked(ctx context.Context, fopt inspection.FilterOptions, opt Options, res retrieval.JobResult, w io.Writer, size int64, workers int) ([]string, error) {
 	// A chunked scan cannot stitch context across a boundary: scanChunk only
 	// renumbers the match line, so before/after context would carry
 	// section-local numbers. writeMatchesForJob already guards on
-	// ContextLines == 0; normalize here too so the invariant holds locally
-	// and a future caller cannot silently get wrong context line numbers.
-	fopt.Context = 0
+	// ContextLines == 0; refusing here turns a future caller's mistake into a
+	// loud error instead of output that looks right but numbers lines wrongly.
+	if fopt.Context != 0 {
+		return nil, fmt.Errorf("chunked scan requires Context == 0, got %d", fopt.Context)
+	}
 	job := report.OneLine(res.Job.Name)
 	f, err := os.Open(res.Path)
 	if err != nil {
@@ -553,7 +850,25 @@ func (a *App) writeMatchesChunked(ctx context.Context, fopt inspection.FilterOpt
 	}
 	// The log's sparse line index, when the cache recorded one, makes the
 	// split a few small reads instead of a full sequential pass over the file.
-	chunks, splitErr := inspection.SplitChunksIndexed(ctx, f, size, workers, res.LineIndex)
+	var (
+		chunks   []inspection.Chunk
+		splitErr error
+	)
+	if len(res.LineIndex) > 0 {
+		chunks, splitErr = inspection.SplitChunksIndexed(ctx, f, size, workers, res.LineIndex, res.LineIndexHash)
+	} else {
+		// Un-indexed log: the counting pass the split needs anyway also yields an
+		// index, which is recorded so this log is never counted twice. The split
+		// returns no index for degenerate shapes; that is simply nothing to save.
+		var (
+			index []inspection.LineIndexEntry
+			hash  uint64
+		)
+		chunks, index, hash, splitErr = inspection.SplitChunksParallelIndexed(ctx, f, size, workers)
+		if splitErr == nil && len(index) > 0 && a.persistLineIndex != nil {
+			a.persistLineIndex(res.Job.ID, size, index, hash)
+		}
+	}
 	f.Close()
 	if isCtxErr(splitErr) {
 		return nil, splitErr
@@ -564,12 +879,29 @@ func (a *App) writeMatchesChunked(ctx context.Context, fopt inspection.FilterOpt
 		return a.writeMatchesTo(ctx, fopt, opt, res, w)
 	}
 
+	// A section's lifecycle. One owner (drainSection) performs every transition,
+	// so "read failure" and "write failure" are distinct named states instead of
+	// something re-derived from pipe and error identity at each call site.
+	type sectionState int
+	const (
+		sectionPending     sectionState = iota // worker started, nothing read yet
+		sectionProducing                       // output is being copied
+		sectionEmpty                           // finished without producing output
+		sectionDrained                         // output fully copied
+		sectionReadFailed                      // the worker's own failure
+		sectionWriteFailed                     // w rejected the output
+		sectionCancelled                       // the caller's context ended
+	)
 	type section struct {
-		pr    *io.PipeReader
-		pw    *io.PipeWriter
-		done  chan struct{}
-		stats inspection.FilterStats
+		pr     *io.PipeReader
+		pw     *io.PipeWriter
+		done   chan struct{}
+		cancel context.CancelFunc
+		stats  inspection.FilterStats
+		// err is the worker's own failure, normalized to nil when the failure was
+		// caused by the drainer stopping the scan.
 		err   error
+		state sectionState
 	}
 	sections := make([]section, len(chunks))
 	stop := make(chan struct{})
@@ -577,17 +909,27 @@ func (a *App) writeMatchesChunked(ctx context.Context, fopt inspection.FilterOpt
 	var wg sync.WaitGroup
 	for i := range chunks {
 		pr, pw := io.Pipe()
-		sections[i] = section{pr: pr, pw: pw, done: make(chan struct{})}
+		scanCtx, scanCancel := context.WithCancel(ctx)
+		sections[i] = section{
+			pr: pr, pw: pw, done: make(chan struct{}),
+			cancel: scanCancel, state: sectionPending,
+		}
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
+			defer close(sections[i].done)
 			s := &sections[i]
-			s.stats, s.err = scanChunk(ctx, res.Path, chunks[i], fopt, job, s.pw, stop)
+			s.stats, s.err = scanChunk(scanCtx, res.Path, chunks[i], fopt, job, s.pw, stop)
 			if errors.Is(s.err, errStopRendering) {
 				s.err = nil
 			}
+			// Cancellation and a closed pipe both mean "the drainer stopped us":
+			// the caller's context is still alive, so this is not a failure and
+			// must not be reported as one.
+			if ctx.Err() == nil && (errors.Is(s.err, context.Canceled) || errors.Is(s.err, io.ErrClosedPipe)) {
+				s.err = nil
+			}
 			s.pw.CloseWithError(s.err)
-			close(s.done)
 		}(i)
 	}
 
@@ -598,69 +940,90 @@ func (a *App) writeMatchesChunked(ctx context.Context, fopt inspection.FilterOpt
 		head     = make([]byte, 1)
 		writeErr error
 	)
-	halt := func(err error) {
-		if writeErr == nil {
-			writeErr = err
-		}
+	// abort stops the whole fan-out: closing every read end releases a worker
+	// blocked on a full pipe, and cancelling every scan context stops a
+	// match-sparse section from scanning a range nobody will read.
+	abort := func(err error) {
 		stopOnce.Do(func() { close(stop) })
 		for j := range sections {
 			sections[j].pr.CloseWithError(err)
+			if sections[j].cancel != nil {
+				sections[j].cancel()
+			}
 		}
 	}
-	for i := range sections {
+	// drainSection copies one section's output into w and returns its terminal
+	// state. It is the only reader of a section pipe; the one-byte read is the
+	// emptiness test that decides whether a separator is due.
+	drainSection := func(i int) (sectionState, error) {
 		s := &sections[i]
-		// A pipe read error here is the section worker's own failure (it closed
-		// the pipe with s.err): a read failure, handled below via s.err, not a
-		// write failure, so it must not halt.
 		n, _ := io.ReadFull(s.pr, head)
-		if n == 1 && writeErr == nil {
+		var copyErr error
+		if n == 1 {
+			s.state = sectionProducing
 			// A section that produced nothing must not introduce a separator, and
 			// the first block of the log must not be led by one.
 			if !firstOut {
 				if _, err := w.Write(stdoutNewline); err != nil {
-					halt(err)
+					copyErr = err
 				}
 			}
-			if writeErr == nil {
+			if copyErr == nil {
 				firstOut = false
 				if _, err := w.Write(head[:1]); err != nil {
-					halt(err)
+					copyErr = err
 				} else if _, err := io.Copy(w, s.pr); err != nil {
-					// Copy fails on a write to w or on the worker's read error.
-					// halt closes the pipes either way (a worker blocked on a
-					// full pipe must be released); the s.err check below tells
-					// the two apart once the worker has finished.
-					halt(err)
+					// Copy fails either on a write to w or on the worker's read
+					// error; which one it was is decidable once the worker has
+					// finished, so it is classified below.
+					copyErr = err
 				}
 			}
 		}
 		<-s.done
+		switch {
+		case isCtxErr(s.err):
+			return sectionCancelled, s.err
+		case copyErr != nil && (s.err == nil || !errors.Is(copyErr, s.err)):
+			// The copy failed on w, not because the worker failed.
+			return sectionWriteFailed, copyErr
+		case s.err != nil:
+			return sectionReadFailed, s.err
+		case n == 0:
+			return sectionEmpty, nil
+		default:
+			return sectionDrained, nil
+		}
+	}
+
+	for i := range sections {
+		state, err := drainSection(i)
+		s := &sections[i]
+		s.state = state
 		total.TotalLines += s.stats.TotalLines
 		total.TruncatedLines += s.stats.TruncatedLines
 		total.MatchCount += s.stats.MatchCount
 		printed += s.stats.MatchCount
-		if isCtxErr(s.err) {
-			// Cancelled mid-scan: not a read failure, and not something the
-			// notes should describe as a completed search.
-			writeErr = nil
-			stopOnce.Do(func() { close(stop) })
-			for j := range sections {
-				sections[j].pr.CloseWithError(s.err)
-			}
+		switch state {
+		case sectionCancelled:
+			// Cancelled mid-scan: not a read failure, and not something the notes
+			// should describe as a completed search.
+			abort(err)
 			wg.Wait()
-			return nil, s.err
-		}
-		// A worker failure is a read failure, reported as a note like the
-		// serial path. halt may have fired on the pipe error it caused; that
-		// does not make it a write failure.
-		if s.err != nil && (writeErr == nil || errors.Is(writeErr, s.err)) {
-			writeErr = nil
-			stopOnce.Do(func() { close(stop) })
-			for j := range sections {
-				sections[j].pr.CloseWithError(s.err)
+			return nil, err
+		case sectionWriteFailed:
+			if writeErr == nil {
+				writeErr = err
 			}
-			wg.Wait()
-			return []string{fmt.Sprintf("rnv: cannot read log for %s: %v", job, s.err)}, nil
+			abort(err)
+		case sectionReadFailed:
+			// Only a failure that no write error explains is the worker's own: a
+			// read failure, reported as a note like the serial path.
+			if writeErr == nil {
+				abort(err)
+				wg.Wait()
+				return []string{fmt.Sprintf("rnv: cannot read log for %s: %v", job, err)}, nil
+			}
 		}
 	}
 	wg.Wait()
@@ -668,7 +1031,10 @@ func (a *App) writeMatchesChunked(ctx context.Context, fopt inspection.FilterOpt
 		return nil, err
 	}
 	if writeErr != nil {
-		return matchNotes(opt, res, job, total, printed, false), fmt.Errorf("%w: %v", errWriteFailed, writeErr)
+		// halt() stopped the remaining sections, so `total` covers only the
+		// sections drained before the failure. Stats-derived notes would describe
+		// a partial scan as if it were the whole log.
+		return nil, fmt.Errorf("%w: %v", errWriteFailed, writeErr)
 	}
 	return matchNotes(opt, res, job, total, printed, false), nil
 }

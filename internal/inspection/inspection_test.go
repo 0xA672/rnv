@@ -1108,3 +1108,157 @@ func TestScansStopOnCancellation(t *testing.T) {
 		}
 	})
 }
+
+// The context ring must be bounded in bytes, not only in lines: --context asks
+// for N lines, and without a per-line budget a log of huge lines would let the
+// ring grow with line length instead of staying inside a fixed budget.
+func TestContextLineLimitBoundsRingBytes(t *testing.T) {
+	cases := []struct {
+		window, maxLine, want int
+	}{
+		{0, 1 << 20, 1 << 20},                      // no context: caller's limit stands
+		{1, 1 << 20, 1 << 20},                      // one line never exceeds the budget
+		{1000, 1 << 20, contextBudgetBytes / 1000}, // scaled to the budget
+		{1000, 4096, 4096},                         // already below the scaled value
+		{4000, 1 << 20, contextBudgetBytes / 4000}, // scaled, still above the floor
+		{100000, 1 << 20, 4 << 10},                 // scaled below the floor: clamped up
+		{100, 0, contextBudgetBytes / 100},         // default limit is scaled too
+	}
+	for _, c := range cases {
+		if got := contextLineLimit(c.window, c.maxLine); got != c.want {
+			t.Fatalf("contextLineLimit(%d, %d) = %d, want %d", c.window, c.maxLine, got, c.want)
+		}
+	}
+}
+
+// A huge-context scan over huge lines must still return matches; lines past the
+// scaled limit are evaluated on a prefix and reported as truncated.
+func TestStreamFilterHugeContextTruncatesLongLines(t *testing.T) {
+	huge := strings.Repeat("x", 200<<10) + "error" + strings.Repeat("y", 200<<10)
+	var b strings.Builder
+	for i := 0; i < 60; i++ {
+		b.WriteString(huge)
+		b.WriteByte('\n')
+	}
+	b.WriteString("error line\n")
+	opt := FilterOptions{Pattern: regexp.MustCompile("error"), Context: 1000}
+	var matches []Match
+	stats, err := StreamFilterFn(context.Background(), strings.NewReader(b.String()), opt, DefaultMaxLineBytes, func(m Match) error {
+		matches = append(matches, m)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("StreamFilterFn: %v", err)
+	}
+	if stats.TruncatedLines == 0 {
+		t.Fatal("no truncated lines reported; the scaled limit did not apply")
+	}
+	// Every match still renders; the prefix rule only decides what is visible.
+	if stats.MatchCount != len(matches) {
+		t.Fatalf("%d matches rendered, want %d", len(matches), stats.MatchCount)
+	}
+}
+
+// collectLiteral runs one literal search through StreamFilterFn.
+func collectLiteral(t *testing.T, content, literal string, maxLine, max int) ([]Match, FilterStats) {
+	t.Helper()
+	var got []Match
+	stats, err := StreamFilterFn(context.Background(), strings.NewReader(content),
+		FilterOptions{Literal: []byte(literal), MaxMatches: max}, maxLine,
+		func(m Match) error {
+			got = append(got, m)
+			return nil
+		})
+	if err != nil {
+		t.Fatalf("StreamFilterFn(%q): %v", literal, err)
+	}
+	return got, stats
+}
+
+// assertLiteralPathsAgree compares the block fast path with the per-line scanner
+// on the same input. Byte-identical results are the contract: the fast path must
+// be an optimization, never a semantic change.
+func assertLiteralPathsAgree(t *testing.T, name, content, literal string, maxLine, max int) {
+	t.Helper()
+	disableLiteralFastPath = true
+	wantMatches, wantStats := collectLiteral(t, content, literal, maxLine, max)
+	disableLiteralFastPath = false
+	gotMatches, gotStats := collectLiteral(t, content, literal, maxLine, max)
+	if !reflect.DeepEqual(gotStats, wantStats) {
+		t.Fatalf("%s: stats = %+v, want %+v", name, gotStats, wantStats)
+	}
+	if len(gotMatches) != len(wantMatches) {
+		t.Fatalf("%s: %d matches, want %d", name, len(gotMatches), len(wantMatches))
+	}
+	for i := range wantMatches {
+		if !reflect.DeepEqual(gotMatches[i], wantMatches[i]) {
+			t.Fatalf("%s: match %d = %+v, want %+v", name, i, gotMatches[i], wantMatches[i])
+		}
+	}
+}
+
+func TestLiteralFastPathMatchesPerLine(t *testing.T) {
+	defer func(old bool) { disableLiteralFastPath = old }(disableLiteralFastPath)
+
+	var sparse strings.Builder
+	for i := 0; i < 20000; i++ {
+		if i%911 == 0 {
+			sparse.WriteString("error: needle here\n")
+		} else {
+			fmt.Fprintf(&sparse, "ordinary line %d\n", i)
+		}
+	}
+	var dense strings.Builder
+	for i := 0; i < 20000; i++ {
+		sparse.WriteString("") // keep the builder patterns distinguishable
+		dense.WriteString("needle\n")
+	}
+	// A literal straddling the block boundary: the occurrence starts just before
+	// 256 KiB and ends just after it.
+	boundary := strings.Repeat("a", literalBlockBytes-len("needle")+2) + "needle" + "\n" + strings.Repeat("b\n", 1000)
+	// A 200 KiB line whose only occurrence sits far past the 64 KiB prefix.
+	longPrefix := strings.Repeat("z", 100<<10) + "needle" + strings.Repeat("z", 100<<10) + "\n"
+	longInside := strings.Repeat("z", 1<<10) + "needle" + strings.Repeat("z", 200<<10) + "\n"
+
+	cases := []struct {
+		name    string
+		content string
+		literal string
+		maxLine int
+		max     int
+	}{
+		{"sparse", sparse.String(), "needle", DefaultMaxLineBytes, 0},
+		{"dense", dense.String(), "needle", DefaultMaxLineBytes, 0},
+		{"empty input", "", "needle", DefaultMaxLineBytes, 0},
+		{"blank lines", "\n\n\nneedle\n\n", "needle", DefaultMaxLineBytes, 0},
+		{"no trailing newline", "a\nneedle", "needle", DefaultMaxLineBytes, 0},
+		{"crlf", "a\r\nneedle\r\nb-needle\r\n", "needle", DefaultMaxLineBytes, 0},
+		{"block boundary", boundary, "needle", DefaultMaxLineBytes, 0},
+		{"long line past prefix", longPrefix, "needle", literalFastMinLine, 0},
+		{"long line inside prefix", longInside, "needle", literalFastMinLine, 0},
+		{"capped", strings.Repeat("needle\n", 50), "needle", DefaultMaxLineBytes, 3},
+		{"literal only at eof", strings.Repeat("x\n", 5000) + "needle", "needle", DefaultMaxLineBytes, 0},
+		{"many hits one line", "needle needle needle\n", "needle", DefaultMaxLineBytes, 0},
+	}
+	for _, c := range cases {
+		assertLiteralPathsAgree(t, c.name, c.content, c.literal, c.maxLine, c.max)
+	}
+}
+
+// Random shapes — lengths that fall either side of the block size, random
+// newlines, hits at every alignment — keep the two paths pinned together.
+func TestLiteralFastPathRandomized(t *testing.T) {
+	defer func(old bool) { disableLiteralFastPath = old }(disableLiteralFastPath)
+	rng := rand.New(rand.NewSource(7))
+	tokens := []string{"a", "needle", "\n", "\n", "\n", "\r", "zz", "nee", "dle"}
+	for iter := 0; iter < 24; iter++ {
+		var b strings.Builder
+		target := 8<<10 + rng.Intn(400<<10)
+		for b.Len() < target {
+			b.WriteString(tokens[rng.Intn(len(tokens))])
+		}
+		content := b.String()
+		assertLiteralPathsAgree(t, fmt.Sprintf("random-%d/needle", iter), content, "needle", literalFastMinLine, 0)
+		assertLiteralPathsAgree(t, fmt.Sprintf("random-%d/a", iter), content, "a", literalFastMinLine, 0)
+	}
+}

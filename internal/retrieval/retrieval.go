@@ -145,6 +145,10 @@ type JobResult struct {
 	// find line-aligned boundaries without a second pass over the file. Empty
 	// for a log cached before the index existed.
 	LineIndex []inspection.LineIndexEntry
+	// LineIndexHash is the fingerprint of LineIndex and the body it describes.
+	// A chunked scan verifies it before trusting the entries; zero means the
+	// index predates fingerprints (or is absent).
+	LineIndexHash uint64
 }
 
 // Result is the outcome for a set of jobs. Warnings are derived from the
@@ -241,12 +245,14 @@ func fetchOne(ctx context.Context, c *github.Client, store *cache.Store, repo gi
 		jr.RetrievedAt = rec.RetrievedAt
 		jr.Path = logPath
 		jr.LineIndex = rec.LineIndex
+		jr.LineIndexHash = rec.LineIndexHash
 		// The index is trusted only after it agrees with the record's independent
 		// line total and byte size. A torn or version-skewed record that flips one
 		// field is caught here, and the chunked scan falls back to a counting
 		// split rather than reporting wrong line numbers.
 		if !lineIndexConsistent(rec) {
 			jr.LineIndex = nil
+			jr.LineIndexHash = 0
 			if opt.Logf != nil {
 				opt.Logf("line index for %s is inconsistent with its record; using a counting split", textsafe.OneLine(job.Name))
 			}
@@ -370,17 +376,19 @@ func fetchOne(ctx context.Context, c *github.Client, store *cache.Store, repo gi
 	jr.Path = store.LogPath(repo, run.ID, attempt, job.ID)
 
 	jr.LineIndex = stats.index
+	jr.LineIndexHash = stats.indexHash
 	rec = cache.LogRecord{
-		JobID:       job.ID,
-		JobName:     job.Name,
-		State:       string(jr.State),
-		Reason:      jr.Reason,
-		Bytes:       jr.Bytes,
-		Lines:       jr.Lines,
-		RetrievedAt: jr.RetrievedAt,
-		FromArchive: jr.FromArchive,
-		BodyETag:    bodyETag,
-		LineIndex:   stats.index,
+		JobID:         job.ID,
+		JobName:       job.Name,
+		State:         string(jr.State),
+		Reason:        jr.Reason,
+		Bytes:         jr.Bytes,
+		Lines:         jr.Lines,
+		RetrievedAt:   jr.RetrievedAt,
+		FromArchive:   jr.FromArchive,
+		BodyETag:      bodyETag,
+		LineIndex:     stats.index,
+		LineIndexHash: stats.indexHash,
 	}
 	// The record is written first and the body renamed into place second. That
 	// order makes the intermediate state "record without body", which cache
@@ -420,8 +428,10 @@ type streamStats struct {
 	bytes   int64
 	lines   int
 	limited bool
-	// index is the sparse line index built while the bytes were written.
-	index []inspection.LineIndexEntry
+	// index is the sparse line index built while the bytes were written, and
+	// indexHash fingerprints it together with the bytes it describes.
+	index     []inspection.LineIndexEntry
+	indexHash uint64
 }
 
 // zipMagicLen is how many bytes identify a ZIP payload.
@@ -527,6 +537,7 @@ func withStagedLog(logDir string, maxBytes int64, produce func(io.Writer) error)
 	stats.bytes = counter.bytes
 	stats.lines = counter.lineCount()
 	stats.index = counter.index.Entries()
+	stats.indexHash = counter.index.Fingerprint()
 	return path, stats, nil
 }
 

@@ -1,10 +1,11 @@
 package inspection
 
 import (
-	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
+	"hash/fnv"
 	"io"
 	"sort"
 	"sync"
@@ -41,6 +42,9 @@ var (
 // with that line's number. A later chunked scan uses the entries to find
 // line-aligned boundaries without re-reading the log.
 //
+// It also fingerprints the document it describes (see Fingerprint), so a later
+// scan can tell a usable index from one that no longer matches its file.
+//
 // The implicit first entry is {0, 1} and is not stored.
 type LineIndexBuilder struct {
 	step    int64
@@ -48,6 +52,10 @@ type LineIndexBuilder struct {
 	pos     int64
 	lines   int64
 	entries []LineIndexEntry
+	// head and tail hold the first and last indexFingerprintWindow bytes of the
+	// stream for the document fingerprint.
+	head []byte
+	tail []byte
 }
 
 // NewLineIndexBuilder returns a builder recording one entry every step bytes.
@@ -69,6 +77,20 @@ func NewLineIndexBuilder(step int64) *LineIndexBuilder {
 func (b *LineIndexBuilder) Add(p []byte) int64 {
 	if len(p) == 0 {
 		return 0
+	}
+	// Keep the stream's head and tail for the document fingerprint. Only the
+	// newest window of bytes is retained, so this costs a few kilobytes of copy
+	// per chunk regardless of log size.
+	if len(b.head) < indexFingerprintWindow {
+		need := indexFingerprintWindow - len(b.head)
+		if need > len(p) {
+			need = len(p)
+		}
+		b.head = append(b.head, p[:need]...)
+	}
+	b.tail = append(b.tail, p...)
+	if len(b.tail) > indexFingerprintWindow {
+		b.tail = append(b.tail[:0], b.tail[len(b.tail)-indexFingerprintWindow:]...)
 	}
 	var (
 		cursor  int   // bytes of p already counted, p[:cursor]
@@ -125,6 +147,100 @@ func (b *LineIndexBuilder) Entries() []LineIndexEntry {
 	return b.entries
 }
 
+// indexFingerprintWindow is how much of the log's head and tail the document
+// fingerprint covers. Four kilobytes each is enough to notice a different or
+// rewritten file at a trivial read cost, while the entries themselves bind the
+// numbers to this exact log.
+const indexFingerprintWindow = 4 << 10
+
+// indexFingerprint hashes one index document: the described log's byte size, its
+// first and last window bytes, and every entry's offset and line number.
+//
+// The fingerprint is the cheap, whole-document complement to the split's
+// per-use checks. Those catch a first entry that shifted and any anchor a scan
+// happens to cross; a stored anchor whose Line was flipped and never crossed
+// would otherwise be trusted. Binding the entries to a hash verified up front
+// makes a damaged document fall back to the parallel split, which recomputes
+// every number from the file.
+func indexFingerprint(size int64, head, tail []byte, entries []LineIndexEntry) uint64 {
+	h := fnv.New64a()
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], uint64(size))
+	h.Write(buf[:])
+	h.Write(head)
+	h.Write(tail)
+	for _, e := range entries {
+		binary.LittleEndian.PutUint64(buf[:], uint64(e.Offset))
+		h.Write(buf[:])
+		binary.LittleEndian.PutUint64(buf[:], uint64(e.Line))
+		h.Write(buf[:])
+	}
+	return h.Sum64()
+}
+
+// Fingerprint returns the document fingerprint for the entries recorded so far.
+func (b *LineIndexBuilder) Fingerprint() uint64 {
+	return indexFingerprint(b.pos, b.head, b.tail, b.Entries())
+}
+
+// verifyIndexFingerprint recomputes the document fingerprint from the file and
+// reports whether the stored one matches it. A zero stored hash means the record
+// predates fingerprints: nothing to verify, and the per-use checks still apply.
+func verifyIndexFingerprint(ctx context.Context, r io.ReaderAt, size int64, entries []LineIndexEntry, stored uint64) (bool, error) {
+	if stored == 0 {
+		return true, nil
+	}
+	head, tail, err := readIndexWindow(ctx, r, size)
+	if err != nil {
+		return false, err
+	}
+	return indexFingerprint(size, head, tail, entries) == stored, nil
+}
+
+// readIndexWindow returns the head and tail windows a fingerprint covers. The
+// two reads are what makes the fingerprint cheap to verify.
+func readIndexWindow(ctx context.Context, r io.ReaderAt, size int64) (head, tail []byte, err error) {
+	window := int64(indexFingerprintWindow)
+	if size < window {
+		window = size
+	}
+	head, err = readIndexSpan(ctx, r, 0, window)
+	if err != nil {
+		return nil, nil, err
+	}
+	tail, err = readIndexSpan(ctx, r, size-window, window)
+	if err != nil {
+		return nil, nil, err
+	}
+	return head, tail, nil
+}
+
+// readIndexSpan reads exactly n bytes at off, tolerating a short final read.
+func readIndexSpan(ctx context.Context, r io.ReaderAt, off, n int64) ([]byte, error) {
+	if n <= 0 {
+		return nil, nil
+	}
+	buf := make([]byte, n)
+	read := 0
+	for read < len(buf) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		k, err := r.ReadAt(buf[read:], off+int64(read))
+		read += k
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return nil, err
+		}
+		if k == 0 {
+			return nil, io.ErrNoProgress
+		}
+	}
+	return buf[:read], nil
+}
+
 // Chunk is a byte range of a log that starts on a line boundary.
 type Chunk struct {
 	// Offset is the byte offset where the chunk's first line starts.
@@ -155,42 +271,64 @@ func SplitChunks(ctx context.Context, r io.ReaderAt, size int64, parts int) ([]C
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if parts == 1 {
+		// A single part has no interior boundary to find, so scanning the file
+		// to discover that would be a full pass for nothing.
+		return finishChunks([]Chunk{{FirstLine: 1}}, size), nil
+	}
 	step := size / int64(parts)
 	if step <= 0 {
 		step = 1
 	}
 	chunks := []Chunk{{FirstLine: 1}}
-	br := bufio.NewReaderSize(io.NewSectionReader(r, 0, size), 256<<10)
+	// One block scan per 256 KiB replaces one ReadSlice call per line: only the
+	// newline positions matter here, so a line that spans blocks needs no carry
+	// and a line longer than the buffer needs no special case.
+	bp := scanBufPool.Get().(*[]byte)
+	defer scanBufPool.Put(bp)
+	buf := *bp
 	var (
 		offset int64
 		lines  int
 		next   = step
-		reads  int
+		blocks int
 	)
-	for {
-		segment, err := br.ReadSlice('\n')
-		offset += int64(len(segment))
-		reads++
-		if err := ctxDone(ctx, reads); err != nil {
+	for offset < size && len(chunks) < parts {
+		blocks++
+		if err := ctxDone(ctx, blocks); err != nil {
 			return nil, err
 		}
-		switch {
-		case err == nil:
-			lines++
-		case errors.Is(err, bufio.ErrBufferFull):
-			// Still inside a line: this offset is not a boundary.
-			continue
-		case errors.Is(err, io.EOF):
-			// A final line without a delimiter: no boundary after it either.
-		default:
-			return nil, err
+		n, err := r.ReadAt(buf, offset)
+		if n > 0 {
+			block := buf[:n]
+			for i := 0; i < len(block); {
+				j := bytes.IndexByte(block[i:], '\n')
+				if j < 0 {
+					break
+				}
+				i += j + 1
+				lines++
+				pos := offset + int64(i)
+				// Every newline is a candidate boundary; place it when it has
+				// passed the next target and is strictly past the previous one.
+				if pos >= next && pos > chunks[len(chunks)-1].Offset {
+					chunks = append(chunks, Chunk{Offset: pos, FirstLine: lines + 1})
+					next += step
+					if len(chunks) == parts {
+						// All boundaries are placed: whatever remains belongs to
+						// the last chunk, so stop reading.
+						return finishChunks(chunks, size), nil
+					}
+				}
+			}
+			offset += int64(n)
 		}
 		if err != nil {
-			break
-		}
-		if offset >= next && len(chunks) < parts && offset > chunks[len(chunks)-1].Offset {
-			chunks = append(chunks, Chunk{Offset: offset, FirstLine: lines + 1})
-			next += step
+			if errors.Is(err, io.EOF) {
+				// A final line without a delimiter: no boundary after it either.
+				break
+			}
+			return nil, err
 		}
 	}
 	return finishChunks(chunks, size), nil
@@ -227,17 +365,39 @@ const maxSplitPieces = 16
 // error — is handed to SplitChunks, which is always correct. The result is
 // therefore identical to SplitChunks by construction, and the tests pin it.
 func SplitChunksParallel(ctx context.Context, r io.ReaderAt, size int64, parts int) ([]Chunk, error) {
+	chunks, _, _, err := splitChunksParallelMarked(ctx, r, size, parts, false)
+	return chunks, err
+}
+
+// SplitChunksParallelIndexed returns what SplitChunksParallel returns together
+// with the sparse line index its counting pass established for free, plus that
+// index's fingerprint. Persisting the index turns the next scan of the same log
+// from two passes into a handful of probe reads (see cache.Store.SaveLineIndex).
+//
+// Degenerate shapes — a line spanning the probe limit, a gap between piece
+// boundaries — still return correct chunks but no index: they take the sequential
+// fallback, which has no per-piece counts to contribute. A caller must therefore
+// treat a nil index as "nothing to persist", not as an error.
+func SplitChunksParallelIndexed(ctx context.Context, r io.ReaderAt, size int64, parts int) ([]Chunk, []LineIndexEntry, uint64, error) {
+	return splitChunksParallelMarked(ctx, r, size, parts, true)
+}
+
+// splitChunksParallelMarked is the shared body of the two entry points. It
+// records the sparse index only when wantIndex is set, so the plain split keeps
+// its allocation profile.
+func splitChunksParallelMarked(ctx context.Context, r io.ReaderAt, size int64, parts int, wantIndex bool) ([]Chunk, []LineIndexEntry, uint64, error) {
 	if parts < 1 {
 		parts = 1
 	}
 	if size <= 0 {
-		return []Chunk{{FirstLine: 1}}, nil
+		return []Chunk{{FirstLine: 1}}, nil, 0, nil
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, 0, err
 	}
 	if parts == 1 || size < parallelSplitMinBytes {
-		return SplitChunks(ctx, r, size, parts)
+		chunks, err := SplitChunks(ctx, r, size, parts)
+		return chunks, nil, 0, err
 	}
 	step := size / int64(parts)
 	if step <= 0 {
@@ -256,10 +416,11 @@ func SplitChunksParallel(ctx context.Context, r io.ReaderAt, size int64, parts i
 	for k := 1; k < pieces; k++ {
 		start, ok, err := lineStartAtOrAfter(ctx, r, size, size*int64(k)/int64(pieces))
 		if err != nil {
-			return nil, err
+			return nil, nil, 0, err
 		}
 		if !ok || start < starts[k-1] {
-			return SplitChunks(ctx, r, size, parts)
+			chunks, err := SplitChunks(ctx, r, size, parts)
+			return chunks, nil, 0, err
 		}
 		starts[k] = start
 	}
@@ -279,38 +440,156 @@ func SplitChunksParallel(ctx context.Context, r io.ReaderAt, size int64, parts i
 		}
 		go func(k int, targets []int64) {
 			defer wg.Done()
-			results[k] = scanPiece(ctx, r, size, lo, hi, targets)
+			results[k] = scanPiece(ctx, r, size, lo, hi, targets, wantIndex)
 		}(k, targets)
 	}
 	wg.Wait()
 
 	chunks := []Chunk{{FirstLine: 1}}
+	var marks []LineIndexEntry
 	lineBase := int64(1) // 1-based number of the line at starts[k]
 	for k := 0; k < pieces; k++ {
 		res := results[k]
 		if res.err != nil {
-			return nil, res.err
+			return nil, nil, 0, res.err
 		}
 		if res.tooFar {
-			return SplitChunks(ctx, r, size, parts)
+			chunks, err := SplitChunks(ctx, r, size, parts)
+			return chunks, nil, 0, err
+		}
+		if wantIndex {
+			// Piece-local marks become document marks: offset by the piece start,
+			// line by the piece's first line. The guard keeps the document strict
+			// even if a degenerate shape produced two marks for one boundary.
+			for _, e := range res.index {
+				g := LineIndexEntry{Offset: starts[k] + e.Offset, Line: lineBase + e.Line - 1}
+				if n := len(marks); n > 0 && (g.Offset <= marks[n-1].Offset || g.Line <= marks[n-1].Line) {
+					continue
+				}
+				marks = append(marks, g)
+			}
 		}
 		for _, hit := range res.hits {
 			if !hit.found {
 				// The last line has no delimiter: no boundary at or after this
 				// target, and none after it either.
-				return finishChunks(chunks, size), nil
+				return finishChunks(chunks, size), nil, 0, nil
 			}
 			if hit.offset <= chunks[len(chunks)-1].Offset {
 				// One line spans two targets. The sequential pass would put the
 				// second boundary after that line, which cannot be known from
 				// the counts gathered here.
-				return SplitChunks(ctx, r, size, parts)
+				chunks, err := SplitChunks(ctx, r, size, parts)
+				return chunks, nil, 0, err
 			}
 			chunks = append(chunks, Chunk{Offset: hit.offset, FirstLine: int(lineBase + hit.lines)})
 		}
 		lineBase += res.total
 	}
-	return finishChunks(chunks, size), nil
+	chunks = finishChunks(chunks, size)
+	if !wantIndex || len(marks) == 0 {
+		return chunks, nil, 0, nil
+	}
+	head, tail, err := readIndexWindow(ctx, r, size)
+	if err != nil {
+		// The index is a bonus: a failure to fingerprint it must never fail the
+		// split the caller actually asked for.
+		return chunks, nil, 0, nil
+	}
+	return chunks, marks, indexFingerprint(size, head, tail, marks), nil
+}
+
+// SplitPieces divides size bytes into at most parts line-aligned pieces and
+// returns their start offsets followed by a sentinel of size.
+//
+// Unlike SplitChunks and SplitChunksParallel it never counts newlines, so a
+// caller that can renumber its own output after a barrier — error extraction
+// does — gets a line-aligned tiling for the cost of a few probe reads instead of
+// a full read pass. With a usable index the boundaries come from boundaryNear;
+// otherwise from lineStartAtOrAfter probes.
+//
+// A target neither source can resolve (a line longer than the probe limit) ends
+// the tiling early: the remaining range becomes the last piece. That costs
+// parallelism on such a degenerate log but not correctness, because the pieces
+// still tile the file on line starts.
+func SplitPieces(ctx context.Context, r io.ReaderAt, size int64, parts int, index []LineIndexEntry, hash uint64) ([]int64, error) {
+	if parts < 1 {
+		parts = 1
+	}
+	if size <= 0 {
+		return []int64{0}, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if parts > maxSplitPieces {
+		parts = maxSplitPieces
+	}
+	if parts == 1 {
+		return []int64{0, size}, nil
+	}
+	step := size / int64(parts)
+	if step <= 0 {
+		step = 1
+	}
+	useIndex := len(index) > 0 && indexWellFormed(index, size)
+	if useIndex {
+		ok, err := verifyIndexFingerprint(ctx, r, size, index, hash)
+		if err != nil {
+			return nil, err
+		}
+		useIndex = ok
+	}
+	// The probe buffer is only needed while the index is in use; a later flip to
+	// probes uses the pool directly.
+	var buf []byte
+	if useIndex {
+		bp := probeBufPool.Get().(*[]byte)
+		defer probeBufPool.Put(bp)
+		buf = *bp
+	}
+	starts := make([]int64, 0, parts+1)
+	starts = append(starts, 0)
+	for target := step; len(starts) < parts && target < size; target += step {
+		var (
+			offset int64
+			ok     bool
+		)
+		if useIndex {
+			o, _, status, err := boundaryNear(ctx, r, size, index, target, buf)
+			if err != nil {
+				return nil, err
+			}
+			switch status {
+			case indexOK:
+				offset, ok = o, true
+			case indexNoBoundary:
+				// The last line has no delimiter: no boundary at or after target,
+				// and none after it either.
+				starts = append(starts, size)
+				return starts, nil
+			default:
+				// The index does not describe this file: stop trusting it and
+				// resolve this and later targets with probes.
+				useIndex = false
+			}
+		}
+		if !useIndex {
+			o, found, err := lineStartAtOrAfter(ctx, r, size, target)
+			if err != nil {
+				return nil, err
+			}
+			offset, ok = o, found
+		}
+		if !ok {
+			break
+		}
+		if offset > starts[len(starts)-1] {
+			starts = append(starts, offset)
+		}
+	}
+	starts = append(starts, size)
+	return starts, nil
 }
 
 // finishChunks fills in each chunk's length from the next chunk's offset.
@@ -390,6 +669,9 @@ type pieceResult struct {
 	total int64
 	// hits has one entry per target assigned to the piece, in order.
 	hits []boundaryHit
+	// index holds the sparse line marks this piece's counting pass established:
+	// offsets relative to the piece start, lines relative to its first line.
+	index []LineIndexEntry
 	// tooFar is set when a boundary search had to read past splitProbeLimit.
 	tooFar bool
 	err    error
@@ -400,11 +682,18 @@ type pieceResult struct {
 // continue into the next piece — so the counts for targets include those extra
 // bytes while total does not; the merge adds them up per piece, so every
 // newline is counted once.
-func scanPiece(ctx context.Context, r io.ReaderAt, size, start, end int64, targets []int64) pieceResult {
+func scanPiece(ctx context.Context, r io.ReaderAt, size, start, end int64, targets []int64, wantIndex bool) pieceResult {
 	res := pieceResult{hits: make([]boundaryHit, len(targets))}
 	bp := scanBufPool.Get().(*[]byte)
 	defer scanBufPool.Put(bp)
 	buf := *bp
+	// When the caller wants the index, the counting pass already sees every byte
+	// of the piece, so recording it costs one lookup per block rather than a
+	// second read. The plain split keeps its original per-block cost.
+	var idx *LineIndexBuilder
+	if wantIndex {
+		idx = NewLineIndexBuilder(LineIndexStep)
+	}
 	var (
 		pos   = start
 		count int64 // newlines in [start, pos)
@@ -453,7 +742,15 @@ func scanPiece(ctx context.Context, r io.ReaderAt, size, start, end int64, targe
 				}
 				ti++
 			}
-			count += int64(bytes.Count(block, newlineByte))
+			// One pass serves both purposes when the index is wanted: the builder
+			// returns the block's newline count, which is exactly what the counter
+			// needs, and records the marks that fall in it. Without an index the
+			// block is counted directly.
+			if idx != nil {
+				count += idx.Add(block)
+			} else {
+				count += int64(bytes.Count(block, newlineByte))
+			}
 			if pos < end {
 				within := int64(n)
 				if pos+within > end {
@@ -480,6 +777,16 @@ func scanPiece(ctx context.Context, r io.ReaderAt, size, start, end int64, targe
 		}
 	}
 	res.total = total
+	if idx == nil {
+		return res
+	}
+	// A block may run past end while a target is resolved, so marks past the
+	// piece boundary belong to the next piece and are dropped here.
+	for _, e := range idx.Entries() {
+		if e.Offset < end-start {
+			res.index = append(res.index, e)
+		}
+	}
 	return res
 }
 
@@ -508,7 +815,7 @@ func scanPiece(ctx context.Context, r io.ReaderAt, size, start, end int64, targe
 // The chunks still tile the file with correct line numbers; only the degree of
 // parallelism differs on such degenerate logs, and the probe limit below hands
 // those to the parallel split anyway.
-func SplitChunksIndexed(ctx context.Context, r io.ReaderAt, size int64, parts int, index []LineIndexEntry) ([]Chunk, error) {
+func SplitChunksIndexed(ctx context.Context, r io.ReaderAt, size int64, parts int, index []LineIndexEntry, hash uint64) ([]Chunk, error) {
 	if parts < 1 {
 		parts = 1
 	}
@@ -519,6 +826,14 @@ func SplitChunksIndexed(ctx context.Context, r io.ReaderAt, size int64, parts in
 		return nil, err
 	}
 	if len(index) == 0 || !indexWellFormed(index, size) {
+		return SplitChunksParallel(ctx, r, size, parts)
+	}
+	// The document fingerprint is checked before any entry is trusted: a stored
+	// document that no longer describes this file (a torn record, or an index
+	// written for a different body) is dropped rather than used.
+	if ok, err := verifyIndexFingerprint(ctx, r, size, index, hash); err != nil {
+		return nil, err
+	} else if !ok {
 		return SplitChunksParallel(ctx, r, size, parts)
 	}
 	bp := probeBufPool.Get().(*[]byte)

@@ -83,11 +83,20 @@ rnv update --check    # report whether an update is available (no install)
 
 - Requires `go` on PATH. The running process keeps the old version until the
   next `rnv` is started; the command prints the new version once done.
-- A binary that was not produced by `go install` cannot be replaced safely, so
-  `rnv update` prints the exact `go install` command to run instead.
+- The running binary must live in the directory `go install` writes to (`GOBIN`,
+  or `$GOPATH/bin`); otherwise the install would replace a different file than
+  the one being run, so `rnv update` refuses and prints the exact `go install`
+  command to run instead. Symlinked launchers are resolved on both sides.
+- A target that is not newer than the running version installs nothing and says
+  so (`already up to date`, or `X is not newer than Y; nothing installed` with
+  the manual downgrade command). Self-upgrade never downgrades by accident.
 - `--check` never touches the binary: it exits `0` and prints whether an update
   is available, which makes it the agent-friendly form.
 - `--target` accepts a `v` prefix or none (`v0.2.0` and `0.2.0` both work).
+- `--timeout` bounds the whole command, including `go install`; a proxy that
+  accepts the connection and never answers cannot hang it, and each proxy
+  request is separately capped (30 s) so one unresponsive probe cannot consume
+  the entire budget.
 
 ---
 
@@ -99,6 +108,12 @@ go test ./...
 ```
 
 No third-party dependencies: everything is Go standard library.
+
+CI runs `go build`, `go vet`, a `gofmt` check and `go test ./...` on Linux and
+Windows, plus `go test -race ./...` with `CGO_ENABLED=1`. The race detector needs
+cgo, which a local `CGO_ENABLED=0` shell cannot provide, so that job exists in
+`.github/workflows/ci.yml` rather than being skipped everywhere — the chunked
+scans, ordered drains and parallel retrieval are exactly what it is for.
 
 ---
 
@@ -418,6 +433,26 @@ The hot paths are streaming scans, and they are built to stay that way:
   structurally from the parsed regexp (`regexp/syntax`), so anything with a group, anchor,
   class, quantifier or case-fold flag stays with the engine. Tests cross-check both paths
   against `regexp` line by line, so they change throughput only.
+- **A plain literal with no `--context`** takes a block scanner: the log is searched with
+  `bytes.Index` and only the lines that contain the literal are materialized. A line that
+  does not contain it is never converted, never matched, and never allocated for — the
+  per-line scanner is bypassed entirely. Tests drive both implementations over the same
+  content (including literals straddling block boundaries and lines longer than the scan
+  limit) and require identical matches and stats.
+- **Error extraction reads a large log once**: pieces are found with probe reads and each
+  piece counts its own lines, so the merge renumbers findings instead of paying for a
+  counting pass over the whole file first.
+- **Chunked scans are self-indexing**: when an un-indexed cached log has to be counted, the
+  sparse line index that pass establishes is fingerprinted and recorded in the cache, so
+  the next scan of that log resolves boundaries with a few probe reads instead of another
+  full pass. A fingerprint over the size, the head and tail bytes and every entry is
+  verified before any entry is trusted; a mismatch falls back to a counting split.
+- **`logs --grep` overlaps downloads and scans**: each job's log is scanned as it lands
+  while the remaining logs keep downloading, and results are still printed in job order,
+  so wall-clock is about `max(download, scan)` instead of their sum.
+- **`--context` is bounded in bytes, not only in lines**: a large window scales the
+  per-line limit down so the context ring stays inside a fixed budget, and lines longer
+  than that limit are evaluated on their prefix and reported like any other truncated line.
 - **Log-sized copies** share one pooled 256 KiB buffer instead of allocating per job or
   per archive entry, and `metadata.json` is streamed through the JSON encoder into its
   staging file rather than marshaled whole.
@@ -525,6 +560,23 @@ complete logs is a complete retrieval. Per-job states:
 
 The aggregate status is derived by `retrieval.OverallState` — a single source
 of truth shared by `Result.summarize` and the report builder.
+
+### Self-update state (`internal/update`)
+
+`update.StateKind` names every user-visible outcome of `rnv update`, so the CLI
+switches on one field instead of decoding booleans:
+
+| Kind | Meaning | Payload |
+|---|---|---|
+| `StateUnknown` | nothing was resolved (the operation failed first) | — |
+| `StateCheckedUpToDate` | the target is not newer than the running version | `Err` carries the reason |
+| `StateUpdateAvailable` | a newer version exists (`--check`) | `Target` |
+| `StateInstalled` | the binary was replaced | `Target`, `InstallCmd` |
+| `StateNotNewer` | apply found nothing newer; nothing installed | `Target` |
+| `StateDryRun` | the install command was reported, not run | `InstallCmd` |
+
+Operational failures are error returns, not states, and a failure to resolve the
+version is what maps to exit code 5 (network); a failed install keeps exit 1.
 
 ### CLI types (`internal/cli`)
 

@@ -136,7 +136,7 @@ func TestSplitChunksIndexedIsCorrect(t *testing.T) {
 			size := int64(len(data))
 			index := buildIndex(data, LineIndexStep, nil)
 			for _, parts := range []int{1, 2, 3, 8, 64} {
-				chunks, err := SplitChunksIndexed(ctx, bytes.NewReader(data), size, parts, index)
+				chunks, err := SplitChunksIndexed(ctx, bytes.NewReader(data), size, parts, index, 0)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -207,7 +207,7 @@ func TestSplitChunksIndexedFallsBackOnBadIndex(t *testing.T) {
 		"line zero":          mutate(func(e []LineIndexEntry) { e[0].Line = 0 }),
 	}
 	for name, index := range bad {
-		got, err := SplitChunksIndexed(ctx, bytes.NewReader(data), size, 4, index)
+		got, err := SplitChunksIndexed(ctx, bytes.NewReader(data), size, 4, index, 0)
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
@@ -228,7 +228,7 @@ func TestSplitChunksIndexedFallsBackOnBadIndex(t *testing.T) {
 			e[i].Line++
 		}
 	})
-	got, err := SplitChunksIndexed(ctx, bytes.NewReader(data), size, 4, shifted)
+	got, err := SplitChunksIndexed(ctx, bytes.NewReader(data), size, 4, shifted, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,7 +240,7 @@ func TestSplitChunksIndexedFallsBackOnBadIndex(t *testing.T) {
 	// Cancellation is honoured before any read.
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
-	if _, err := SplitChunksIndexed(cancelled, bytes.NewReader(data), size, 4, good); err == nil {
+	if _, err := SplitChunksIndexed(cancelled, bytes.NewReader(data), size, 4, good, 0); err == nil {
 		t.Fatal("cancelled split returned no error")
 	}
 }
@@ -282,20 +282,20 @@ func TestSplitChunksIndexedReportsReadErrors(t *testing.T) {
 	// failure on a byte it does not touch is legitimately never observed.)
 	for _, off := range []int64{1000, size / 2} {
 		reader := &failPast{r: bytes.NewReader(data), off: off, err: boom}
-		if _, err := SplitChunksIndexed(ctx, reader, size, 4, index); !errors.Is(err, boom) {
+		if _, err := SplitChunksIndexed(ctx, reader, size, 4, index, 0); !errors.Is(err, boom) {
 			t.Fatalf("read failure at %d: err = %v, want %v", off, err, boom)
 		}
 	}
 	// A reader that makes no progress is an error, not a hang or a silent
 	// "no boundary".
-	if _, err := SplitChunksIndexed(ctx, stuckReaderAt{}, size, 4, index); err == nil {
+	if _, err := SplitChunksIndexed(ctx, stuckReaderAt{}, size, 4, index, 0); err == nil {
 		t.Fatal("a reader that never returns data produced chunks")
 	}
 	// A clean end of input (a final unterminated line) is not an error: the
 	// split simply stops placing boundaries there.
 	unterminated := bytes.TrimRight(data, "\n")
 	uindex := buildIndex(unterminated, LineIndexStep, nil)
-	if _, err := SplitChunksIndexed(ctx, bytes.NewReader(unterminated), int64(len(unterminated)), 4, uindex); err != nil {
+	if _, err := SplitChunksIndexed(ctx, bytes.NewReader(unterminated), int64(len(unterminated)), 4, uindex, 0); err != nil {
 		t.Fatalf("unterminated final line: err = %v, want nil", err)
 	}
 }
@@ -320,7 +320,7 @@ func TestSplitChunksIndexedRejectsShiftedLineNumbers(t *testing.T) {
 	}
 	assertSequential := func(name string, index []LineIndexEntry) {
 		t.Helper()
-		got, err := SplitChunksIndexed(ctx, bytes.NewReader(data), size, 4, index)
+		got, err := SplitChunksIndexed(ctx, bytes.NewReader(data), size, 4, index, 0)
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
@@ -358,7 +358,7 @@ func TestSplitChunksIndexedReadsLittle(t *testing.T) {
 	// length of the line crossing the target; the synthetic log's longest line
 	// is three steps, so five steps per boundary is a generous bound.
 	r := &budgetReaderAt{r: bytes.NewReader(data), budget: int64(parts) * 5 * LineIndexStep}
-	chunks, err := SplitChunksIndexed(context.Background(), r, int64(len(data)), parts, index)
+	chunks, err := SplitChunksIndexed(context.Background(), r, int64(len(data)), parts, index, 0)
 	if err != nil {
 		t.Fatalf("indexed split read too much or failed: %v", err)
 	}
@@ -367,5 +367,172 @@ func TestSplitChunksIndexedReadsLittle(t *testing.T) {
 	}
 	if r.reads > r.budget || r.reads > int64(len(data))/3 {
 		t.Fatalf("read %d bytes for a %d byte log", r.reads, len(data))
+	}
+}
+
+// indexedDoc builds an index document and its fingerprint for data.
+func indexedDoc(data []byte, step int64) ([]LineIndexEntry, uint64) {
+	b := NewLineIndexBuilder(step)
+	b.Add(data)
+	return b.Entries(), b.Fingerprint()
+}
+
+// A damaged document must not be used. The fingerprint covers every entry, so a
+// single flipped Line number is caught even when no scan happens to cross that
+// entry — the case the per-use checks cannot see. The read budget proves the
+// split fell back to recomputing boundaries from the file.
+func TestSplitChunksIndexedRejectsDamagedDocument(t *testing.T) {
+	rng := rand.New(rand.NewSource(11))
+	data := synthIndexLog(rng, 16<<20, int(LineIndexStep)*3)
+	index, hash := indexedDoc(data, LineIndexStep)
+	if len(index) < 8 {
+		t.Fatalf("only %d entries; not enough to corrupt a distant anchor", len(index))
+	}
+	// Flip the Line of an entry near the end: with four parts no target consults
+	// it as an anchor, so nothing else in the split would notice.
+	damaged := append([]LineIndexEntry(nil), index...)
+	damaged[len(damaged)-1].Line += 5
+
+	const parts = 4
+	want, err := SplitChunksParallel(context.Background(), bytes.NewReader(data), int64(len(data)), parts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Enough budget for the fingerprint windows only; a counting split over a
+	// 16 MiB log blows straight through it.
+	r := &budgetReaderAt{r: bytes.NewReader(data), budget: 1 << 20}
+	if _, err := SplitChunksIndexed(context.Background(), r, int64(len(data)), parts, damaged, hash); err == nil {
+		t.Fatalf("damaged document was used instead of falling back (read %d bytes)", r.reads)
+	}
+	// And the honest document still takes the cheap path and agrees.
+	good := &budgetReaderAt{r: bytes.NewReader(data), budget: int64(parts) * 5 * LineIndexStep}
+	got, err := SplitChunksIndexed(context.Background(), good, int64(len(data)), parts, index, hash)
+	if err != nil {
+		t.Fatalf("valid document: %v", err)
+	}
+	for i := range want {
+		if i >= len(got) || got[i] != want[i] {
+			t.Fatalf("chunk %d = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
+
+// The fingerprint also covers the body, so an index recorded for a different or
+// rewritten file is rejected even when its entries look well formed.
+func TestSplitChunksIndexedRejectsForeignBody(t *testing.T) {
+	rng := rand.New(rand.NewSource(12))
+	data := synthIndexLog(rng, 8<<20, int(LineIndexStep)*2)
+	index, hash := indexedDoc(data, LineIndexStep)
+
+	// Same size, different content in the tail: the entries still describe a
+	// plausible log, but not this one.
+	other := append([]byte(nil), data...)
+	copy(other[len(other)-(4<<10):], bytes.Repeat([]byte("x"), 4<<10))
+
+	r := &budgetReaderAt{r: bytes.NewReader(other), budget: 1 << 20}
+	if _, err := SplitChunksIndexed(context.Background(), r, int64(len(other)), 4, index, hash); err == nil {
+		t.Fatalf("index for a different body was used instead of falling back (read %d bytes)", r.reads)
+	}
+}
+
+// A record written before fingerprints existed (hash zero) keeps working: the
+// per-use checks are still the guard, and this pins that the format change does
+// not invalidate old caches.
+func TestSplitChunksIndexedAcceptsLegacyIndexWithoutHash(t *testing.T) {
+	rng := rand.New(rand.NewSource(13))
+	data := synthIndexLog(rng, 8<<20, int(LineIndexStep)*2)
+	index, _ := indexedDoc(data, LineIndexStep)
+	want, err := SplitChunksParallel(context.Background(), bytes.NewReader(data), int64(len(data)), 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := SplitChunksIndexed(context.Background(), bytes.NewReader(data), int64(len(data)), 4, index, 0)
+	if err != nil {
+		t.Fatalf("legacy index: %v", err)
+	}
+	for i := range want {
+		if i >= len(got) || got[i] != want[i] {
+			t.Fatalf("chunk %d = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
+
+// The counting pass hands back a usable index for free: an indexed split driven
+// by it must agree with the plain split, which is what makes persisting it safe.
+// The read budget proves the second split used the index instead of counting.
+func TestSplitChunksParallelIndexedYieldsUsableIndex(t *testing.T) {
+	rng := rand.New(rand.NewSource(31))
+	data := synthIndexLog(rng, 8<<20, int(LineIndexStep)*2)
+	size := int64(len(data))
+	const parts = 4
+
+	chunks, index, hash, err := SplitChunksParallelIndexed(context.Background(), bytes.NewReader(data), size, parts)
+	if err != nil {
+		t.Fatalf("SplitChunksParallelIndexed: %v", err)
+	}
+	if len(index) == 0 {
+		t.Fatal("no index recorded; the counting pass should produce one")
+	}
+	if hash == 0 {
+		t.Fatal("no fingerprint recorded")
+	}
+	want, err := SplitChunks(context.Background(), bytes.NewReader(data), size, parts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(chunks) != len(want) {
+		t.Fatalf("%d chunks, want %d", len(chunks), len(want))
+	}
+	for i := range want {
+		if chunks[i] != want[i] {
+			t.Fatalf("chunk %d = %+v, want %+v", i, chunks[i], want[i])
+		}
+	}
+
+	// The recorded index resolves boundaries with probes only; a budgeted reader
+	// fails if the split falls back to counting the whole file.
+	r := &budgetReaderAt{r: bytes.NewReader(data), budget: int64(parts)*5*LineIndexStep + 1<<20}
+	got, err := SplitChunksIndexed(context.Background(), r, size, parts, index, hash)
+	if err != nil {
+		t.Fatalf("indexed split of a recorded index: %v (read %d bytes)", err, r.reads)
+	}
+	for i := range want {
+		if i >= len(got) || got[i] != want[i] {
+			t.Fatalf("indexed chunk %d = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
+
+// windowFailReaderAt fails only reads whose length is exactly the fingerprint
+// window, which is how the post-split fingerprint read is targeted without
+// breaking the piece scans the split itself needs.
+type windowFailReaderAt struct {
+	r      *bytes.Reader
+	window int
+}
+
+func (w windowFailReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if len(p) == w.window {
+		return 0, errors.New("fingerprint window unreadable")
+	}
+	return w.r.ReadAt(p, off)
+}
+
+// A record-level failure must not fail the split the caller asked for: the index
+// is a bonus.
+func TestSplitChunksParallelIndexedStillSplitsOnFingerprintFailure(t *testing.T) {
+	rng := rand.New(rand.NewSource(32))
+	data := synthIndexLog(rng, 4<<20, int(LineIndexStep)*2)
+	size := int64(len(data))
+	r := windowFailReaderAt{r: bytes.NewReader(data), window: indexFingerprintWindow}
+	chunks, index, hash, err := SplitChunksParallelIndexed(context.Background(), r, size, 4)
+	if err != nil {
+		t.Fatalf("split must not fail because the index could not be fingerprinted: %v", err)
+	}
+	if len(chunks) < 2 {
+		t.Fatalf("%d chunks, want a real split", len(chunks))
+	}
+	if index != nil || hash != 0 {
+		t.Fatalf("index=%v hash=%d, want neither", index, hash)
 	}
 }

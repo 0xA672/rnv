@@ -1367,3 +1367,341 @@ func TestCancelledScanIsNotAFailureNote(t *testing.T) {
 		t.Fatalf("printMatchLogs err = %v, want context.Canceled", err)
 	}
 }
+
+// failAfterWriter accepts n bytes and then fails, standing in for a closed pipe
+// or a full disk.
+type failAfterWriter struct {
+	remaining int
+}
+
+func (w *failAfterWriter) Write(p []byte) (int, error) {
+	if w.remaining <= 0 {
+		return 0, errors.New("injected write failure")
+	}
+	if len(p) > w.remaining {
+		n := w.remaining
+		w.remaining = 0
+		return n, errors.New("injected write failure")
+	}
+	w.remaining -= len(p)
+	return len(p), nil
+}
+
+// A scan aborted by a write failure must not describe the prefix it managed to
+// scan: "no matches" (or a truncation count) derived from a partial scan is a
+// claim about the whole log that was never checked.
+func TestWriteFailureSuppressesMatchNotes(t *testing.T) {
+	var b strings.Builder
+	for i := 0; i < 2000; i++ {
+		fmt.Fprintf(&b, "line %d error: boom\n", i)
+	}
+	path := filepath.Join(t.TempDir(), "log.txt")
+	if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var a App
+	opt := Options{Grep: "error", GrepRe: regexp.MustCompile("error")}
+	fopt := matchOptions(opt)
+	res := retrieval.JobResult{Job: github.Job{Name: "job"}, State: retrieval.Complete, Path: path}
+
+	for _, tc := range []struct {
+		name    string
+		chunked bool
+	}{
+		{"serial", false},
+		{"chunked", true},
+	} {
+		w := &failAfterWriter{remaining: 40} // fails after the first record or two
+		var notes []string
+		var err error
+		if tc.chunked {
+			notes, err = a.writeMatchesChunked(context.Background(), fopt, opt, res, w, int64(len(b.String())), 4)
+		} else {
+			notes, err = a.writeMatchesTo(context.Background(), fopt, opt, res, w)
+		}
+		if err == nil {
+			t.Fatalf("%s: nil error, want a write failure", tc.name)
+		}
+		if !errors.Is(err, errWriteFailed) {
+			t.Fatalf("%s: err = %v, want errWriteFailed", tc.name, err)
+		}
+		if len(notes) != 0 {
+			t.Fatalf("%s: notes = %v, want none on an aborted scan", tc.name, notes)
+		}
+	}
+}
+
+// Multi-job grep must not skip intra-log chunking: with several jobs selected,
+// a single huge log still gets split across cores. The chunk-open hook is the
+// observable: forcing it to fail makes only the chunked path report a read note.
+func TestMultiJobGrepUsesChunkedScan(t *testing.T) {
+	dir := t.TempDir()
+	var b strings.Builder
+	for i := 0; i < 400; i++ {
+		fmt.Fprintf(&b, "line %d error: boom\n", i)
+	}
+	mkLog := func(name string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	results := []retrieval.JobResult{
+		{Job: github.Job{Name: "job-a"}, State: retrieval.Complete, Path: mkLog("a.log")},
+		{Job: github.Job{Name: "job-b"}, State: retrieval.Complete, Path: mkLog("b.log")},
+	}
+
+	oldMin := chunkedGrepMinBytes
+	chunkedGrepMinBytes = 1
+	defer func() { chunkedGrepMinBytes = oldMin }()
+	oldOpen := openChunkFile
+	defer func() { openChunkFile = oldOpen }()
+	openChunkFile = func(string) (*os.File, error) { return nil, errors.New("injected open failure") }
+
+	var out, errOut strings.Builder
+	app := New(&out, &errOut)
+	app.IsTerminal = func(io.Writer) bool { return false }
+	opt := Options{Grep: "error", GrepRe: regexp.MustCompile("error"), Concurrency: 2}
+	if err := app.printMatchLogs(context.Background(), opt, results); err != nil {
+		t.Fatalf("printMatchLogs: %v", err)
+	}
+	if n := strings.Count(errOut.String(), "cannot read log"); n != len(results) {
+		t.Fatalf("%d read notes, want %d (chunked scan not used per job):\n%s", n, len(results), errOut.String())
+	}
+}
+
+// Unavailable logs must not make the single real log take a parallel path: with
+// one scannable job there is nothing to parallelise, and the serial path is the
+// only one that prints no per-job header.
+func TestSingleAvailableLogStaysSerial(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "log.txt")
+	if err := os.WriteFile(path, []byte("one error: boom\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	results := []retrieval.JobResult{
+		{Job: github.Job{Name: "only"}, State: retrieval.Complete, Path: path},
+		{Job: github.Job{Name: "gone-a"}, State: retrieval.Missing, Reason: "no log"},
+		{Job: github.Job{Name: "gone-b"}, State: retrieval.Missing, Reason: "no log"},
+	}
+	var out, errOut strings.Builder
+	app := New(&out, &errOut)
+	app.IsTerminal = func(io.Writer) bool { return false }
+	opt := Options{Grep: "error", GrepRe: regexp.MustCompile("error"), Concurrency: 2}
+	if err := app.printMatchLogs(context.Background(), opt, results); err != nil {
+		t.Fatalf("printMatchLogs: %v", err)
+	}
+	if strings.Contains(out.String(), "===== job:") {
+		t.Fatalf("single available log went through a parallel path:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "one error: boom") {
+		t.Fatalf("match missing from serial output:\n%s", out.String())
+	}
+}
+
+// A chunked scan of an un-indexed cached log records the index its counting pass
+// established, so the same log is never counted twice. The recorded document must
+// be usable on its own: an indexed split driven by it has to agree with the plain
+// split.
+func TestUnindexedChunkScanPersistsIndex(t *testing.T) {
+	oldMin := chunkedGrepMinBytes
+	chunkedGrepMinBytes = 1
+	defer func() { chunkedGrepMinBytes = oldMin }()
+
+	var b strings.Builder
+	// Above parallelSplitMinBytes, otherwise the split takes the sequential
+	// fallback, which has no counting pass to contribute an index from.
+	for i := 0; b.Len() < 1<<20; i++ {
+		if i%97 == 0 {
+			fmt.Fprintf(&b, "line %d error: boom\n", i)
+		} else {
+			fmt.Fprintf(&b, "line %d ordinary output\n", i)
+		}
+	}
+	data := []byte(b.String())
+	path := filepath.Join(t.TempDir(), "log.txt")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	app := New(io.Discard, io.Discard)
+	app.IsTerminal = func(io.Writer) bool { return false }
+	var (
+		calls    int
+		gotJobID int64
+		gotSize  int64
+		gotIndex []inspection.LineIndexEntry
+		gotHash  uint64
+	)
+	app.persistLineIndex = func(jobID, size int64, index []inspection.LineIndexEntry, hash uint64) {
+		calls++
+		gotJobID, gotSize, gotIndex, gotHash = jobID, size, index, hash
+	}
+	opt := Options{Grep: "error", GrepRe: regexp.MustCompile("error"), Concurrency: 2}
+	res := retrieval.JobResult{Job: github.Job{ID: 7, Name: "job"}, State: retrieval.Complete, Path: path}
+	if _, err := app.writeMatchesForJob(context.Background(), matchOptions(opt), opt, res, io.Discard); err != nil {
+		t.Fatalf("writeMatchesForJob: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("persistLineIndex called %d times, want 1", calls)
+	}
+	if gotJobID != 7 || gotSize != int64(len(data)) {
+		t.Fatalf("persisted jobID=%d size=%d, want 7 and %d", gotJobID, gotSize, len(data))
+	}
+	if len(gotIndex) == 0 || gotHash == 0 {
+		t.Fatalf("persisted index=%v hash=%d, want a document", gotIndex, gotHash)
+	}
+
+	// The recorded document resolves boundaries on its own and yields the same
+	// split as a fresh count.
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	want, err := inspection.SplitChunksParallel(context.Background(), f, int64(len(data)), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := inspection.SplitChunksIndexed(context.Background(), f, int64(len(data)), 2, gotIndex, gotHash)
+	if err != nil {
+		t.Fatalf("recorded index unusable: %v", err)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("%d chunks from the recorded index, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("chunk %d = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
+
+// syncWriter records output and closes firstWrite the first time anything is
+// written, so a test can prove work happened before the fetch finished.
+type syncWriter struct {
+	mu         sync.Mutex
+	buf        strings.Builder
+	once       sync.Once
+	firstWrite chan struct{}
+}
+
+func newSyncWriter() *syncWriter {
+	return &syncWriter{firstWrite: make(chan struct{})}
+}
+
+func (w *syncWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	n, err := w.buf.Write(p)
+	w.mu.Unlock()
+	w.once.Do(func() { close(w.firstWrite) })
+	return n, err
+}
+
+func (w *syncWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
+
+// The grep path scans each job as its log lands, while other logs are still
+// downloading, and still prints in job order. The fetch below withholds the
+// middle jobs until output has already appeared: getting that far proves the
+// scan of the first job overlapped the remaining downloads.
+func TestPrintMatchesWhileFetchingOrdersAndOverlaps(t *testing.T) {
+	dir := t.TempDir()
+	mk := func(name, body string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	jobs := []github.Job{
+		{ID: 1, Name: "one"},
+		{ID: 2, Name: "two"},
+		{ID: 3, Name: "three"},
+		{ID: 4, Name: "four"},
+	}
+	paths := map[int64]string{
+		1: mk("1.log", "error: first\nplain\n"),
+		2: mk("2.log", "plain\nerror: second\n"),
+		3: mk("3.log", "nothing matching here\n"),
+		4: mk("4.log", "error: fourth\n"),
+	}
+	mkRes := func(id int64) retrieval.JobResult {
+		return retrieval.JobResult{Job: github.Job{ID: id, Name: map[int64]string{1: "one", 2: "two", 3: "three", 4: "four"}[id]}, State: retrieval.Complete, Path: paths[id]}
+	}
+
+	out := newSyncWriter()
+	errOut := &strings.Builder{}
+	app := New(out, errOut)
+	app.IsTerminal = func(io.Writer) bool { return false }
+	opt := Options{Grep: "error", GrepRe: regexp.MustCompile("error"), Concurrency: 2}
+
+	fetch := func(onResult func(retrieval.JobResult)) (*retrieval.Result, error) {
+		// Two retrievable logs land first, which settles the header decision,
+		// then delivery pauses until output appears.
+		onResult(mkRes(1))
+		onResult(mkRes(3))
+		select {
+		case <-out.firstWrite:
+		case <-time.After(10 * time.Second):
+			t.Error("pipeline waited for every download before printing anything")
+		}
+		onResult(mkRes(2))
+		onResult(mkRes(4))
+		return &retrieval.Result{Jobs: []retrieval.JobResult{mkRes(1), mkRes(2), mkRes(3), mkRes(4)}, Total: 4, Retrieved: 4}, nil
+	}
+
+	res, err := app.printMatchesWhileFetching(context.Background(), matchOptions(opt), opt, jobs, fetch)
+	if err != nil {
+		t.Fatalf("printMatchesWhileFetching: %v", err)
+	}
+	if res == nil || res.Retrieved != 4 {
+		t.Fatalf("result = %+v, want 4 retrieved", res)
+	}
+	// Header, body, blank line per job — the same bytes the after-the-fact
+	// streaming path produces.
+	want := "===== job: one () =====\n" +
+		"one:1: error: first\n\n" +
+		"===== job: two () =====\n" +
+		"two:2: error: second\n\n" +
+		"===== job: three () =====\n" +
+		"\n" +
+		"===== job: four () =====\n" +
+		"four:1: error: fourth\n\n"
+	if out.String() != want {
+		t.Fatalf("output:\n%q\nwant:\n%q", out.String(), want)
+	}
+}
+
+// An unavailable log is noted at its place in the order, and the remaining jobs
+// still print.
+func TestPrintMatchesWhileFetchingSkipsUnavailable(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "1.log")
+	if err := os.WriteFile(path, []byte("error: here\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	jobs := []github.Job{{ID: 1, Name: "one"}, {ID: 2, Name: "two"}}
+	out := newSyncWriter()
+	errOut := &strings.Builder{}
+	app := New(out, errOut)
+	app.IsTerminal = func(io.Writer) bool { return false }
+	opt := Options{Grep: "error", GrepRe: regexp.MustCompile("error"), Concurrency: 2}
+	fetch := func(onResult func(retrieval.JobResult)) (*retrieval.Result, error) {
+		onResult(retrieval.JobResult{Job: github.Job{ID: 2, Name: "two"}, State: retrieval.Missing, Reason: "no log"})
+		onResult(retrieval.JobResult{Job: github.Job{ID: 1, Name: "one"}, State: retrieval.Complete, Path: path})
+		return &retrieval.Result{Total: 2, Retrieved: 1}, nil
+	}
+	if _, err := app.printMatchesWhileFetching(context.Background(), matchOptions(opt), opt, jobs, fetch); err != nil {
+		t.Fatalf("printMatchesWhileFetching: %v", err)
+	}
+	if !strings.Contains(errOut.String(), "two: log missing — no log") {
+		t.Fatalf("missing note for the unavailable job:\n%s", errOut.String())
+	}
+	if !strings.Contains(out.String(), "one:1: error: here") {
+		t.Fatalf("available job did not print:\n%s", out.String())
+	}
+}

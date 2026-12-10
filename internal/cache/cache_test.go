@@ -15,6 +15,7 @@ import (
 
 	"github.com/0xA672/rnv/internal/fsutil"
 	"github.com/0xA672/rnv/internal/github"
+	"github.com/0xA672/rnv/internal/inspection"
 )
 
 func testRepo() github.Repo { return github.Repo{Owner: "owner", Name: "repo"} }
@@ -1114,5 +1115,67 @@ func TestConcurrentWalkEvictsTheOldestRuns(t *testing.T) {
 		case i >= evict && err != nil:
 			t.Fatalf("new run %d (%s, %v) was evicted: %v", i, r.dir, r.at, err)
 		}
+	}
+}
+
+// A scan can record the sparse line index it computed for an already-cached log,
+// and the record then carries it (with its fingerprint) for the next scan.
+func TestSaveLineIndexRoundTrip(t *testing.T) {
+	store := New(t.TempDir())
+	repo := testRepo()
+	body := []byte("one\ntwo\nthree\n")
+	rec := LogRecord{JobID: 5, JobName: "x", State: "complete", Bytes: int64(len(body)), Lines: 3}
+	if err := store.SaveLog(repo, 42, 1, rec, body); err != nil {
+		t.Fatal(err)
+	}
+	index := []inspection.LineIndexEntry{{Offset: 4, Line: 2}, {Offset: 8, Line: 3}}
+	if err := store.SaveLineIndex(repo, 42, 1, 5, int64(len(body)), index, 0xabcd); err != nil {
+		t.Fatalf("SaveLineIndex: %v", err)
+	}
+	got, ok, err := store.LoadLogRecord(repo, 42, 1, 5)
+	if err != nil || !ok {
+		t.Fatalf("LoadLogRecord: ok=%v err=%v", ok, err)
+	}
+	if len(got.LineIndex) != 2 || got.LineIndex[1] != index[1] || got.LineIndexHash != 0xabcd {
+		t.Fatalf("record index = %#v hash=%#x", got.LineIndex, got.LineIndexHash)
+	}
+}
+
+// The index is only attached when it still describes the record's body: a size
+// mismatch means the log was re-downloaded, and an existing index is left alone
+// so two scans cannot fight over the record.
+func TestSaveLineIndexRefusesMismatchedRecords(t *testing.T) {
+	store := New(t.TempDir())
+	repo := testRepo()
+	body := []byte("one\ntwo\nthree\n")
+	rec := LogRecord{JobID: 5, JobName: "x", State: "complete", Bytes: int64(len(body)), Lines: 3}
+	if err := store.SaveLog(repo, 42, 1, rec, body); err != nil {
+		t.Fatal(err)
+	}
+	index := []inspection.LineIndexEntry{{Offset: 4, Line: 2}}
+	// Wrong size: the body the scan saw is gone.
+	if err := store.SaveLineIndex(repo, 42, 1, 5, int64(len(body))+1, index, 1); err != nil {
+		t.Fatalf("SaveLineIndex with a stale size must not error: %v", err)
+	}
+	got, _, err := store.LoadLogRecord(repo, 42, 1, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.LineIndex) != 0 {
+		t.Fatalf("index attached despite a size mismatch: %#v", got.LineIndex)
+	}
+	// First real write wins; a second one does not replace it.
+	if err := store.SaveLineIndex(repo, 42, 1, 5, int64(len(body)), index, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveLineIndex(repo, 42, 1, 5, int64(len(body)), nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err = store.LoadLogRecord(repo, 42, 1, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.LineIndex) != 1 || got.LineIndexHash != 1 {
+		t.Fatalf("index was replaced or cleared: %#v hash=%#x", got.LineIndex, got.LineIndexHash)
 	}
 }

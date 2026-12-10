@@ -1025,6 +1025,10 @@ type lineRing struct {
 type ringSlot struct {
 	text []byte
 	num  int
+	// str caches text's string form. A line that is before-context for several
+	// consecutive matches is converted once instead of once per match.
+	str    string
+	hasStr bool
 }
 
 // reset prepares the ring for size entries, reusing the previous backing array
@@ -1052,6 +1056,7 @@ func (r *lineRing) pushBuf(number int, raw []byte) {
 	slot := &r.buf[r.next]
 	slot.text = append(slot.text[:0], raw...)
 	slot.num = number
+	slot.str, slot.hasStr = "", false
 	r.next = (r.next + 1) % len(r.buf)
 	if r.n < len(r.buf) {
 		r.n++
@@ -1066,6 +1071,7 @@ func (r *lineRing) push(l Line) {
 	slot := &r.buf[r.next]
 	slot.text = append(slot.text[:0], l.Text...)
 	slot.num = l.Number
+	slot.str, slot.hasStr = "", false
 	r.next = (r.next + 1) % len(r.buf)
 	if r.n < len(r.buf) {
 		r.n++
@@ -1081,9 +1087,40 @@ func (r *lineRing) snapshot() []Line {
 	start := (r.next - r.n + len(r.buf)) % len(r.buf)
 	for i := 0; i < r.n; i++ {
 		slot := &r.buf[(start+i)%len(r.buf)]
-		out = append(out, Line{Number: slot.num, Text: string(slot.text)})
+		if !slot.hasStr {
+			slot.str = string(slot.text)
+			slot.hasStr = true
+		}
+		out = append(out, Line{Number: slot.num, Text: slot.str})
 	}
 	return out
+}
+
+// contextBudgetBytes bounds the bytes the context ring may hold for one scan.
+// --context asks for N lines, not for N times an unbounded line: without a byte
+// budget, "context 1000" over a log of megabyte lines would buffer about a
+// gigabyte. Longer lines are evaluated on a prefix and reported through
+// TruncatedLines, exactly as a line over DefaultMaxLineBytes already is.
+const contextBudgetBytes = 64 << 20
+
+// contextLineLimit scales the per-line byte limit so the context ring stays
+// within contextBudgetBytes. A scan without context keeps the caller's limit.
+func contextLineLimit(window, maxLine int) int {
+	if window <= 0 {
+		return maxLine
+	}
+	if maxLine <= 0 {
+		maxLine = DefaultMaxLineBytes
+	}
+	const floor = 4 << 10 // never truncate below a normal line just for context
+	scaled := contextBudgetBytes / window
+	if scaled < floor {
+		scaled = floor
+	}
+	if scaled < maxLine {
+		return scaled
+	}
+	return maxLine
 }
 
 // openMatch is one match still collecting after-context.
@@ -1126,6 +1163,160 @@ func EachLine(ctx context.Context, r io.Reader, maxLine int, fn func(line []byte
 	}
 }
 
+// literalBlockBytes is the block size the literal fast path reads. It is also a
+// bound on the per-line limit it accepts: a line that fits inside one block is
+// at most this long, which is what makes the fast path's truncation accounting
+// exact without walking every line's length.
+const literalBlockBytes = 256 << 10
+
+// literalFastMinLine is the smallest per-line limit the fast path accepts, so a
+// block is never larger than the limit and an interior line can never be
+// truncated. Below it the per-line scanner is used.
+const literalFastMinLine = 64 << 10
+
+// disableLiteralFastPath forces the per-line scanner. Tests set it to compare
+// the two implementations on identical input.
+var disableLiteralFastPath bool
+
+// streamLiteralFn is StreamFilterFn for a plain literal with no context: it
+// searches whole blocks with bytes.Index and materializes only the lines that
+// contain the literal, instead of running the line scanner over every line.
+//
+// It is equivalent to the per-line path by construction:
+//   - a line is evaluated on its first maxLine bytes, exactly as the scanner's
+//     truncated prefix, and reported with that prefix as its text;
+//   - a line that fits inside one block is at most maxLine bytes (the block is
+//     never larger than maxLine), so only a line spanning blocks can be
+//     truncated — and only that case needs a byte count;
+//   - one match per line, in line order, with the cap applied the same way.
+func streamLiteralFn(ctx context.Context, r io.Reader, literal []byte, maxLine, maxMatches int, emit func(Match) error) (FilterStats, error) {
+	var stats FilterStats
+	blockSize := literalBlockBytes
+	if maxLine < blockSize {
+		blockSize = maxLine
+	}
+	block := make([]byte, blockSize)
+	var (
+		next     int64  = 1 // number of the line that starts at the current position
+		carry    []byte     // prefix of a line spanning blocks, capped at maxLine
+		carryLen int64      // that line's true length so far
+		carryLn  int64      // its line number
+		stored   int
+	)
+	// emitMatch applies the same cap bookkeeping as the per-line path: matches
+	// past MaxMatches are counted, not emitted.
+	emitMatch := func(ln int64, text []byte) error {
+		stats.MatchCount++
+		if maxMatches == 0 || stored < maxMatches {
+			stored++
+			return emit(Match{Line: int(ln), Text: string(text)})
+		}
+		stats.CapApplied = true
+		return nil
+	}
+	process := func(b []byte) error {
+		cursor := 0
+		if carryLen > 0 {
+			// Finish the line that started in an earlier block.
+			j := bytes.IndexByte(b, '\n')
+			if j < 0 {
+				appendCapped(&carry, b, maxLine)
+				carryLen += int64(len(b))
+				return nil
+			}
+			appendCapped(&carry, b[:j], maxLine)
+			carryLen += int64(j)
+			if bytes.Contains(carry, literal) {
+				if err := emitMatch(carryLn, carry); err != nil {
+					return err
+				}
+			}
+			if carryLen > int64(maxLine) {
+				stats.TruncatedLines++
+			}
+			next = carryLn + 1
+			carry, carryLen = carry[:0], 0
+			cursor = j + 1
+		}
+		for cursor < len(b) {
+			h := bytes.Index(b[cursor:], literal)
+			if h < 0 {
+				break
+			}
+			h += cursor
+			lineStart := cursor + bytes.LastIndexByte(b[cursor:h], '\n') + 1
+			ln := next + int64(bytes.Count(b[cursor:lineStart], newlineByte))
+			rel := bytes.IndexByte(b[h:], '\n')
+			if rel < 0 {
+				// The line continues into the next block: keep its prefix.
+				carryLn = ln
+				appendCapped(&carry, b[lineStart:], maxLine)
+				carryLen = int64(len(b) - lineStart)
+				return nil
+			}
+			lineEnd := h + rel
+			if err := emitMatch(ln, b[lineStart:lineEnd]); err != nil {
+				return err
+			}
+			next = ln + 1
+			cursor = lineEnd + 1
+		}
+		// No further hits. Every newline from cursor ends a line; bytes after the
+		// last one start a line that runs into the next block.
+		next += int64(bytes.Count(b[cursor:], newlineByte))
+		if cursor < len(b) && b[len(b)-1] != '\n' {
+			lineStart := cursor + bytes.LastIndexByte(b[cursor:], '\n') + 1
+			carryLn = next
+			appendCapped(&carry, b[lineStart:], maxLine)
+			carryLen = int64(len(b) - lineStart)
+		}
+		return nil
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return stats, err
+		}
+		n, readErr := io.ReadFull(r, block)
+		if n > 0 {
+			if err := process(block[:n]); err != nil {
+				return stats, err
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
+				break
+			}
+			return stats, readErr
+		}
+	}
+	// A final line without a delimiter is still a line, and it is line carryLn:
+	// next was left at the start of that line when the carry was created.
+	if carryLen > 0 {
+		if bytes.Contains(carry, literal) {
+			if err := emitMatch(carryLn, carry); err != nil {
+				return stats, err
+			}
+		}
+		if carryLen > int64(maxLine) {
+			stats.TruncatedLines++
+		}
+		next = carryLn + 1
+	}
+	stats.TotalLines = int(next - 1)
+	return stats, nil
+}
+
+// appendCapped appends src to dst without letting dst exceed limit bytes. The
+// bytes past the limit are the part the per-line scanner never evaluates.
+func appendCapped(dst *[]byte, src []byte, limit int) {
+	if room := limit - len(*dst); room > 0 {
+		if len(src) > room {
+			src = src[:room]
+		}
+		*dst = append(*dst, src...)
+	}
+}
+
 // FilterStats is what a streaming search reports without retaining matches, so
 // its memory is bounded no matter how many matches a log contains.
 type FilterStats struct {
@@ -1153,6 +1344,16 @@ func StreamFilterFn(ctx context.Context, r io.Reader, opt FilterOptions, maxLine
 	window := opt.Context
 	if window < 0 {
 		window = 0
+	}
+	maxLine = contextLineLimit(window, maxLine)
+	// A plain literal with no context is the dominant grep shape, and it needs no
+	// per-line scanner: a line either contains the literal or it does not. The
+	// gate keeps the fast path exactly equivalent — no context window to stitch,
+	// a literal without a newline (lines exclude it), and a line limit at least a
+	// block (see literalFastMinLine).
+	if !disableLiteralFastPath && window == 0 && len(opt.Literal) > 0 &&
+		!bytes.Contains(opt.Literal, newlineByte) && maxLine >= literalFastMinLine {
+		return streamLiteralFn(ctx, r, opt.Literal, maxLine, opt.MaxMatches, emit)
 	}
 	sc := newLineScanner(r, maxLine)
 	var (
@@ -1436,21 +1637,26 @@ func scanErrorLines(ctx context.Context, sc *lineScanner, base, max int, out []F
 var parallelErrorsMinBytes int64 = 4 << 20
 
 // StreamErrorsParallel is StreamErrorsWithStats for a large log that can be read
-// at random offsets. It splits the log into line-aligned chunks (consulting the
-// cached index when present), scans each chunk on its own goroutine with the
-// same gated core the serial path uses, and merges the findings in chunk order.
+// at random offsets. It cuts the log into line-aligned pieces — consulting the
+// cached index when present, probes otherwise — scans each piece on its own
+// goroutine with the same gated core the serial path uses, and merges the
+// findings in piece order.
 //
-// The result is identical to StreamErrors by construction: chunks tile the file
-// on line boundaries and carry global line numbers, the only cross-chunk
-// semantic — the consecutive-duplicate collapse — is re-applied at each seam,
-// and the cap is applied to the merged, ordered stream so it is deterministic.
-// Below parallelErrorsMinBytes, with parts <= 1, or when the split yields a
-// single chunk, it scans serially.
+// The split is fused into the scan: pieces are self-counting, so the log is read
+// once rather than once per phase. Each worker numbers its findings locally and
+// the merge shifts them by the exact line count of the pieces before it.
+//
+// The result is identical to StreamErrors by construction: the pieces tile the
+// file on line boundaries, the only cross-piece semantic — the
+// consecutive-duplicate collapse — is re-applied at each seam, and the cap is
+// applied to the merged, ordered stream so it is deterministic. Below
+// parallelErrorsMinBytes, with parts <= 1, or when the split yields a single
+// piece, it scans serially.
 //
 // Cancellation and read errors return the findings accumulated so far (a prefix
 // of the serial result) together with the error, matching the package contract.
 // r must be safe for concurrent ReadAt (an *os.File is).
-func StreamErrorsParallel(ctx context.Context, r io.ReaderAt, size int64, parts, max, maxLine int, index []LineIndexEntry) ([]Finding, ErrorsStats, error) {
+func StreamErrorsParallel(ctx context.Context, r io.ReaderAt, size int64, parts, max, maxLine int, index []LineIndexEntry, hash uint64) ([]Finding, ErrorsStats, error) {
 	if max <= 0 {
 		max = 200
 	}
@@ -1462,49 +1668,57 @@ func StreamErrorsParallel(ctx context.Context, r io.ReaderAt, size int64, parts,
 		return StreamErrorsWithStats(ctx, io.NewSectionReader(r, 0, size), max, maxLine)
 	}
 	patternMaskOnce.Do(initPatternMasks)
-	chunks, err := SplitChunksIndexed(ctx, r, size, parts, index)
+	// Only the boundaries are needed here, not the pieces' first line numbers:
+	// each worker scans with local numbering and the merge renumbers from the
+	// pieces' own line counts. That fuses the split into the scan, so an
+	// un-indexed log is read once instead of once to count and once to scan.
+	starts, err := SplitPieces(ctx, r, size, parts, index, hash)
 	if err != nil {
 		return nil, stats, err
 	}
-	if len(chunks) < 2 {
+	n := len(starts) - 1
+	if n < 2 {
 		return StreamErrorsWithStats(ctx, io.NewSectionReader(r, 0, size), max, maxLine)
 	}
 
-	type chunkResult struct {
+	type pieceResult struct {
 		findings  []Finding
 		lines     int
 		truncated int
 		err       error
 	}
-	results := make([]chunkResult, len(chunks))
+	results := make([]pieceResult, n)
 	// published[i] holds len(findings)+1 once worker i finishes, 0 while running.
-	published := make([]atomic.Int64, len(chunks))
-	ctxs := make([]context.Context, len(chunks))
-	cancels := make([]context.CancelFunc, len(chunks))
-	for i := range chunks {
+	published := make([]atomic.Int64, n)
+	ctxs := make([]context.Context, n)
+	cancels := make([]context.CancelFunc, n)
+	for i := 0; i < n; i++ {
 		ctxs[i], cancels[i] = context.WithCancel(ctx)
 	}
 	// A completed raw prefix can lose at most one finding per seam to the
-	// duplicate collapse, so once it reaches max+parts the deduped merge is
-	// guaranteed to hit the cap before any later chunk: those chunks' findings
+	// duplicate collapse, so once it reaches max+pieces the deduped merge is
+	// guaranteed to hit the cap before any later piece: those pieces' findings
 	// are all beyond the cutoff and their scans can be stopped. The margin keeps
 	// the abort sound without tracking dedup across goroutines.
-	abortAt := int64(max + len(chunks))
+	abortAt := int64(max + n)
 	var wg sync.WaitGroup
-	for i := range chunks {
+	for i := 0; i < n; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
 			defer cancels[i]()
-			section := io.NewSectionReader(r, chunks[i].Offset, chunks[i].Length)
-			sc := newLineScanner(section, maxLine)
-			f, lines, trunc, err := scanErrorLines(ctxs[i], sc, chunks[i].FirstLine, 0, nil)
-			results[i] = chunkResult{findings: f, lines: lines, truncated: trunc, err: err}
+			lo, hi := starts[i], starts[i+1]
+			sc := newLineScanner(io.NewSectionReader(r, lo, hi-lo), maxLine)
+			// Local numbering: piece i's first global line number is only known
+			// once pieces 0..i-1 have reported their line counts, so the merge
+			// below renumbers. Findings are small, so this costs O(findings).
+			f, lines, trunc, err := scanErrorLines(ctxs[i], sc, 1, 0, nil)
+			results[i] = pieceResult{findings: f, lines: lines, truncated: trunc, err: err}
 			published[i].Store(int64(len(f)) + 1)
-			// Stop later chunks whose entire preceding prefix is complete and
+			// Stop later pieces whose entire preceding prefix is complete and
 			// already past the cap. The condition is monotonic, so racing
-			// workers cancelling the same chunk is harmless.
-			for j := i + 1; j < len(chunks); j++ {
+			// workers cancelling the same piece is harmless.
+			for j := i + 1; j < n; j++ {
 				var sum int64
 				complete := true
 				for k := 0; k < j; k++ {
@@ -1526,19 +1740,28 @@ func StreamErrorsParallel(ctx context.Context, r io.ReaderAt, size int64, parts,
 	var out []Finding
 	var totalLines, totalTrunc int
 	var mergeErr error
-	for i := range chunks {
+	base := 1
+	for i := 0; i < n; i++ {
 		if len(out) >= max {
 			break
 		}
 		res := results[i]
+		// base is exact: a cap-abort only cancels pieces whose predecessors all
+		// completed, and the merge stops at the aborted piece.
+		if base > 1 {
+			for j := range res.findings {
+				res.findings[j].Line += base - 1
+			}
+		}
 		out = appendFindingsDedup(out, res.findings)
 		totalLines += res.lines
 		totalTrunc += res.truncated
+		base += res.lines
 		if res.err != nil {
 			// A worker stopped early (cancellation or a read error). Its findings
-			// are a prefix of the chunk's, and every earlier chunk completed, so
+			// are a prefix of the piece's, and every earlier piece completed, so
 			// out is a prefix of the serial result. A cap-abort never reaches
-			// here: the merge breaks at the cap before any aborted chunk.
+			// here: the merge breaks at the cap before any aborted piece.
 			mergeErr = res.err
 			break
 		}

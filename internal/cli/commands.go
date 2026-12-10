@@ -274,7 +274,7 @@ func (f *findingsScan) add(res retrieval.JobResult) {
 		// A large log is scanned in parallel sections using the cached line index;
 		// below the fan-out threshold this is the serial scan. Either way the
 		// findings and the truncation count are the same.
-		fs, stats, err := inspection.StreamErrorsParallel(f.ctx, file, size, logWorkers(f.opt.Concurrency), 50, inspection.DefaultMaxLineBytes, res.LineIndex)
+		fs, stats, err := inspection.StreamErrorsParallel(f.ctx, file, size, logWorkers(f.opt.Concurrency), 50, inspection.DefaultMaxLineBytes, res.LineIndex, res.LineIndexHash)
 		if err != nil {
 			// A cancelled or failed scan returns partial results; dropping them is
 			// right because the command is being abandoned or the read failed.

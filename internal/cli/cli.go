@@ -59,6 +59,10 @@ type App struct {
 	// jobsCachedAt is when the job metadata serving this run was cached. Zero
 	// means it came from the network.
 	jobsCachedAt time.Time
+	// persistLineIndex, when set, records a sparse line index that a scan
+	// established for an otherwise un-indexed cached log, so the next scan of
+	// that log takes the indexed split. Nil outside the logs command.
+	persistLineIndex func(jobID, size int64, index []inspection.LineIndexEntry, hash uint64)
 }
 
 // New returns an App writing to stdout and stderr.
@@ -104,14 +108,17 @@ func (a *App) RunContext(ctx context.Context, args []string) int {
 	if opt.Command == CommandCache {
 		return a.runCache(opt)
 	}
-	if opt.Command == CommandUpdate {
-		return a.runUpdate(ctx, opt)
-	}
 
+	// The deadline must cover `update` too: a proxy that accepts the connection
+	// and never answers would otherwise hang the command with no exit code.
 	if opt.Timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, opt.Timeout)
 		defer cancel()
+	}
+
+	if opt.Command == CommandUpdate {
+		return a.runUpdate(ctx, opt)
 	}
 
 	store, err := a.openStore(opt)
@@ -449,16 +456,15 @@ func (a *App) runCache(opt Options) int {
 // --target / positional, or the latest published) and either reports the action
 // (--check) or applies an in-place self-upgrade via `go install`.
 func (a *App) runUpdate(ctx context.Context, opt Options) int {
-	checker := &update.DefaultChecker{
-		GoEnv: func(ctx context.Context, keys ...string) (string, error) {
-			cmdArgs := append([]string{"env"}, keys...)
-			out, err := exec.CommandContext(ctx, "go", cmdArgs...).Output()
-			if err != nil {
-				return "", fmt.Errorf("go env: %w", err)
-			}
-			return string(out), nil
-		},
+	goEnv := func(ctx context.Context, keys ...string) (string, error) {
+		cmdArgs := append([]string{"env"}, keys...)
+		out, err := exec.CommandContext(ctx, "go", cmdArgs...).Output()
+		if err != nil {
+			return "", fmt.Errorf("go env: %w", err)
+		}
+		return string(out), nil
 	}
+	checker := &update.DefaultChecker{GoEnv: goEnv}
 	updater := &update.DefaultUpdater{
 		Go: func(ctx context.Context, args ...string) error {
 			cmd := exec.CommandContext(ctx, "go", args...)
@@ -474,6 +480,7 @@ func (a *App) runUpdate(ctx context.Context, opt Options) int {
 		Current: Version,
 		Checker: checker,
 		Updater: updater,
+		GoEnv:   goEnv,
 	}
 
 	// When the user named an exact version, make sure the proxy actually has
@@ -487,12 +494,9 @@ func (a *App) runUpdate(ctx context.Context, opt Options) int {
 	}
 	st := report.Style{Color: a.useColor(opt)}
 
-	// --check (reused from the global flag set) reports without installing.
-	checkOnly := opt.Check
-
 	var state update.State
 	var err error
-	if checkOnly {
+	if opt.Check {
 		state, err = app.Check(ctx, opt.Target)
 	} else {
 		state, err = app.Update(ctx, opt.Target)
@@ -501,47 +505,53 @@ func (a *App) runUpdate(ctx context.Context, opt Options) int {
 	switch {
 	case errors.Is(err, update.ErrNotSelfUpgrade):
 		a.errorf("rnv: %v", err)
-		a.errorf("rnv: update manually with: go install %s", update.InstallPath)
+		a.errorf("rnv: update manually with: go install %s", installTarget(state))
 		return ExitFailure
 	case err != nil:
-		// A "no newer version" outcome from Check is informational, not an error.
-		if state.Err != nil && !state.Applied {
-			a.errorf("rnv: %v", state.Err)
-			return ExitOK
-		}
 		a.errorf("rnv: %v", err)
-		// A network/API failure resolving the version maps to the network code.
-		if state.Resolved {
+		// Failing to resolve a version at all is a network/proxy failure; a
+		// failed install keeps the local-build failure code.
+		if state.Kind == update.StateUnknown {
 			return ExitNetwork
 		}
 		return ExitFailure
 	}
 
-	if checkOnly {
-		if state.Err != nil {
-			fmt.Fprintf(a.Stdout, "%s: already up to date (%s)\n", st.Bold("rnv"), st.Dim(state.Current))
-			return ExitOK
-		}
+	switch state.Kind {
+	case update.StateCheckedUpToDate:
+		fmt.Fprintf(a.Stdout, "%s: already up to date (%s)\n", st.Bold("rnv"), st.Dim(state.Current))
+		return ExitOK
+	case update.StateUpdateAvailable:
 		fmt.Fprintf(a.Stdout, "%s: %s -> %s available\n", st.Bold("rnv"), st.Dim(state.Current), st.Good(state.Target))
 		fmt.Fprintf(a.Stdout, "%s\n", st.Dim("run `rnv update"+versionSuffix(state.Target)+"` to install"))
 		return ExitOK
-	}
-
-	// Applied.
-	if state.Applied {
+	case update.StateInstalled:
 		fmt.Fprintf(a.Stdout, "%s: installed %s\n", st.Bold("rnv"), st.Good(state.Target))
 		fmt.Fprintf(a.Stdout, "%s\n", st.Dim("the running binary is the old version; start a new `rnv` process to use "+state.Target))
 		return ExitOK
-	}
-	// Reaching here without Applied means the target is not newer than the
-	// running version (or it equals it): nothing was installed.
-	if state.Err != nil || !update.IsNewer(state.Target, state.Current) {
-		fmt.Fprintf(a.Stdout, "%s: already up to date (%s)\n", st.Bold("rnv"), st.Dim(state.Current))
+	case update.StateNotNewer:
+		if state.Target == "" || state.Target == state.Current {
+			fmt.Fprintf(a.Stdout, "%s: already up to date (%s)\n", st.Bold("rnv"), st.Dim(state.Current))
+			return ExitOK
+		}
+		fmt.Fprintf(a.Stdout, "%s: %s is not newer than %s; nothing installed\n",
+			st.Bold("rnv"), state.Target, st.Dim(state.Current))
+		fmt.Fprintf(a.Stdout, "%s\n", st.Dim("to install an older version deliberately: go install "+installTarget(state)))
+		return ExitOK
+	case update.StateDryRun:
+		fmt.Fprintf(a.Stdout, "%s: %s (command: %s)\n", st.Bold("rnv"), st.Dim("dry-run, nothing installed"), state.InstallCmd)
 		return ExitOK
 	}
-	// A dry run (DryRun=true) reports the command without applying it.
-	fmt.Fprintf(a.Stdout, "%s: %s (command: %s)\n", st.Bold("rnv"), st.Dim("dry-run, nothing installed"), state.InstallCmd)
-	return ExitOK
+	a.errorf("rnv: unexpected update state %s", state.Kind)
+	return ExitFailure
+}
+
+// installTarget renders the module@version form used in guidance commands.
+func installTarget(state update.State) string {
+	if state.Target == "" {
+		return update.InstallPath
+	}
+	return update.InstallPath + "@" + state.Target
 }
 
 // versionSuffix renders " --target v0.2.0" when a specific target is given, so

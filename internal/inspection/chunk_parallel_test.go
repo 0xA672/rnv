@@ -207,7 +207,7 @@ func TestSplitChunksParallelFallsBackForVeryLongLines(t *testing.T) {
 			t.Fatalf("chunk %d = %+v, want %+v", i, got[i], want[i])
 		}
 	}
-	if _, err := SplitChunksIndexed(ctx, bytes.NewReader(data), size, 4, nil); err != nil {
+	if _, err := SplitChunksIndexed(ctx, bytes.NewReader(data), size, 4, nil, 0); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -224,7 +224,7 @@ func TestSplitChunksIndexedWithoutIndexMatchesSequential(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := SplitChunksIndexed(ctx, bytes.NewReader(data), size, parts, nil)
+		got, err := SplitChunksIndexed(ctx, bytes.NewReader(data), size, parts, nil, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -266,3 +266,57 @@ func BenchmarkSplitChunksParallel(b *testing.B) {
 }
 
 var _ io.ReaderAt = (*countingReaderAt)(nil)
+
+// zeroReadAt fails the test if anything reads from it, which is how the
+// single-part fast path is pinned: one part needs no boundary, so the file must
+// not be scanned at all.
+type zeroReadAt struct{ t *testing.T }
+
+func (z zeroReadAt) ReadAt([]byte, int64) (int, error) {
+	z.t.Errorf("SplitChunks read the file for parts=1")
+	return 0, io.EOF
+}
+
+func TestSplitChunksSinglePartReadsNothing(t *testing.T) {
+	const size = 4 << 20
+	got, err := SplitChunks(context.Background(), zeroReadAt{t: t}, size, 1)
+	if err != nil {
+		t.Fatalf("SplitChunks(parts=1): %v", err)
+	}
+	want := []Chunk{{Offset: 0, Length: size, FirstLine: 1}}
+	if len(got) != 1 || got[0] != want[0] {
+		t.Fatalf("chunks = %+v, want %+v", got, want)
+	}
+}
+
+// countingBytesReadAt counts bytes delivered, so the early exit is observable:
+// once every boundary is placed the rest of the file must stay unread.
+type countingBytesReadAt struct {
+	r    *bytes.Reader
+	read atomic.Int64
+}
+
+func (c *countingBytesReadAt) ReadAt(p []byte, off int64) (int, error) {
+	n, err := c.r.ReadAt(p, off)
+	c.read.Add(int64(n))
+	return n, err
+}
+
+func TestSplitChunksStopsOnceBoundariesPlaced(t *testing.T) {
+	const size = 4 << 20
+	data := bytes.Repeat([]byte("a line of ordinary width\n"), size/len("a line of ordinary width\n")+1)
+	data = data[:size]
+	c := &countingBytesReadAt{r: bytes.NewReader(data)}
+	chunks, err := SplitChunks(context.Background(), c, size, 4)
+	if err != nil {
+		t.Fatalf("SplitChunks: %v", err)
+	}
+	if len(chunks) != 4 {
+		t.Fatalf("%d chunks, want 4", len(chunks))
+	}
+	// The last boundary sits near 3/4 of the file; reading to EOF would count
+	// every byte.
+	if read := c.read.Load(); read >= size {
+		t.Fatalf("read %d of %d bytes; the split kept reading after placing every boundary", read, size)
+	}
+}

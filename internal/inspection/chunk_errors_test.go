@@ -95,7 +95,7 @@ func TestStreamErrorsParallelMatchesSerial(t *testing.T) {
 			for _, max := range []int{0, 1, 2, 50} {
 				want, wantStats := serialErrors(t, content, max, DefaultMaxLineBytes)
 				for _, idx := range [][]LineIndexEntry{index, nil} {
-					got, gotStats, err := StreamErrorsParallel(ctx, bytes.NewReader(content), size, parts, max, DefaultMaxLineBytes, idx)
+					got, gotStats, err := StreamErrorsParallel(ctx, bytes.NewReader(content), size, parts, max, DefaultMaxLineBytes, idx, 0)
 					if err != nil {
 						t.Fatalf("shape %d parts %d max %d: %v", si, parts, max, err)
 					}
@@ -127,7 +127,7 @@ func TestStreamErrorsParallelSeamDedupe(t *testing.T) {
 	}
 	content := []byte(b.String())
 	size := int64(len(content))
-	chunks, err := SplitChunksIndexed(ctx, bytes.NewReader(content), size, 4, buildIndex(content, LineIndexStep, nil))
+	chunks, err := SplitChunksIndexed(ctx, bytes.NewReader(content), size, 4, buildIndex(content, LineIndexStep, nil), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +140,7 @@ func TestStreamErrorsParallelSeamDedupe(t *testing.T) {
 			t.Fatalf("chunk offset %d is not a line boundary", c.Offset)
 		}
 	}
-	got, _, err := StreamErrorsParallel(ctx, bytes.NewReader(content), size, 4, 0, DefaultMaxLineBytes, buildIndex(content, LineIndexStep, nil))
+	got, _, err := StreamErrorsParallel(ctx, bytes.NewReader(content), size, 4, 0, DefaultMaxLineBytes, buildIndex(content, LineIndexStep, nil), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +162,7 @@ func TestStreamErrorsParallelCapAtSeam(t *testing.T) {
 	size := int64(len(content))
 	for _, max := range []int{1, 2, 3, 7, 50} {
 		want, _ := serialErrors(t, content, max, DefaultMaxLineBytes)
-		got, _, err := StreamErrorsParallel(ctx, bytes.NewReader(content), size, 8, max, DefaultMaxLineBytes, nil)
+		got, _, err := StreamErrorsParallel(ctx, bytes.NewReader(content), size, 8, max, DefaultMaxLineBytes, nil, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -190,7 +190,7 @@ func TestStreamErrorsParallelCancellation(t *testing.T) {
 	// Already cancelled: no work, no findings.
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, _, err := StreamErrorsParallel(cancelled, bytes.NewReader(content), size, 4, 0, DefaultMaxLineBytes, nil); !errors.Is(err, context.Canceled) {
+	if _, _, err := StreamErrorsParallel(cancelled, bytes.NewReader(content), size, 4, 0, DefaultMaxLineBytes, nil, 0); !errors.Is(err, context.Canceled) {
 		t.Fatalf("pre-cancelled: err = %v, want context.Canceled", err)
 	}
 
@@ -199,7 +199,7 @@ func TestStreamErrorsParallelCancellation(t *testing.T) {
 	// chunk scans rather than the split.
 	mid, cancelMid := context.WithCancel(context.Background())
 	reader := &cancelAfterReaderAt{r: bytes.NewReader(content), cancel: cancelMid, after: size / 2}
-	got, _, err := StreamErrorsParallel(mid, reader, size, 4, 0, DefaultMaxLineBytes, buildIndex(content, LineIndexStep, nil))
+	got, _, err := StreamErrorsParallel(mid, reader, size, 4, 0, DefaultMaxLineBytes, buildIndex(content, LineIndexStep, nil), 0)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("mid-cancel: err = %v, want context.Canceled", err)
 	}
@@ -251,7 +251,7 @@ func TestStreamErrorsParallelReadError(t *testing.T) {
 	lo := size/2 + LineIndexStep
 	hi := size/2 + 2*LineIndexStep
 	reader := &failWindow{r: bytes.NewReader(content), lo: lo, hi: hi, err: boom}
-	got, _, err := StreamErrorsParallel(context.Background(), reader, size, 4, 0, DefaultMaxLineBytes, buildIndex(content, LineIndexStep, nil))
+	got, _, err := StreamErrorsParallel(context.Background(), reader, size, 4, 0, DefaultMaxLineBytes, buildIndex(content, LineIndexStep, nil), 0)
 	if !errors.Is(err, boom) {
 		t.Fatalf("read error: err = %v, want %v", err, boom)
 	}
@@ -339,5 +339,46 @@ func TestStreamErrorsAtLineLimit(t *testing.T) {
 	}
 	if stats.TruncatedLines != 1 {
 		t.Fatalf("needle past maxLine: truncated=%d, want 1", stats.TruncatedLines)
+	}
+}
+
+// The extraction path fuses the split into the scan: pieces are found with
+// probes and the pieces' line counts come from the scans themselves, so the log
+// is read once. The two-phase design read every byte twice (once to count, once
+// to scan), which this bounds.
+func TestStreamErrorsParallelReadsLogOnce(t *testing.T) {
+	defer func(old int64) { parallelErrorsMinBytes = old }(parallelErrorsMinBytes)
+	parallelErrorsMinBytes = 1 << 16
+	var b strings.Builder
+	for i := 0; b.Len() < 4<<20; i++ {
+		if i%500 == 0 {
+			fmt.Fprintf(&b, "error: failure number %d\n", i)
+		} else {
+			fmt.Fprintf(&b, "step %d ok\n", i)
+		}
+	}
+	data := []byte(b.String())
+	size := int64(len(data))
+
+	want, _, err := StreamErrorsWithStats(context.Background(), bytes.NewReader(data), 0, DefaultMaxLineBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &countingBytesReadAt{r: bytes.NewReader(data)}
+	got, _, err := StreamErrorsParallel(context.Background(), c, size, 8, 0, DefaultMaxLineBytes, nil, 0)
+	if err != nil {
+		t.Fatalf("StreamErrorsParallel: %v", err)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("%d findings, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("finding %d = %+v, want %+v (line numbers must be global)", i, got[i], want[i])
+		}
+	}
+	// One pass plus the boundary probes: well under the 2x a counting pass costs.
+	if read := c.read.Load(); read > size*3/2 {
+		t.Fatalf("read %d bytes for a %d byte log; the split still costs a full pass", read, size)
 	}
 }

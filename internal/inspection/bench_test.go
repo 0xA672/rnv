@@ -96,7 +96,7 @@ func BenchmarkStreamErrorsParallel16MiB(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		out, _, err := StreamErrorsParallel(context.Background(), bytes.NewReader(data), size, 8, 0, DefaultMaxLineBytes, index)
+		out, _, err := StreamErrorsParallel(context.Background(), bytes.NewReader(data), size, 8, 0, DefaultMaxLineBytes, index, 0)
 		if err != nil {
 			b.Fatal(err)
 		}
