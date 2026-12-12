@@ -54,13 +54,14 @@ shell rc or CI environment.
 
 > **Windows:** the binary is named `rnv.exe`.
 >
-> **No release assets yet.** `@latest` resolves the module, not a tag — install from a
-> pseudo-version once you tag releases (`git tag v0.1.0`, then `@v0.1.0` works).
+> Prebuilt binaries are attached to each GitHub release under the conventional
+> names (`rnv`, `rnv-darwin-arm64`, `rnv-windows-amd64.exe`). Or use the module
+> proxy: `go install github.com/0xA672/rnv/cmd/rnv@v0.1.1`.
 
 Other options:
 
-- **From a checkout:** `git clone https://github.com/0xA672/Runventory && cd Runventory && go build ./cmd/rnv`
-- **No Go at all:** grab a prebuilt binary from an organization that mirrors one, or
+- **From a checkout:** `git clone https://github.com/0xA672/rnv && cd rnv && go build ./cmd/rnv`
+- **No Go at all:** grab a prebuilt binary from the [latest release](https://github.com/0xA672/rnv/releases/latest), or
   build on CI (`go build -o rnv ./cmd/rnv` takes seconds — it is stdlib only).
 
 Dependencies: `git` is required for run discovery (it resolves the current branch/commit).
