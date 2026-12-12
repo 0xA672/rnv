@@ -30,7 +30,14 @@ func (a *App) cmdLogs(ctx context.Context, opt Options, client *github.Client, s
 		return a.fail(err)
 	}
 	if len(selected) == 0 {
-		a.errorf("rnv: no jobs selected")
+		// Say why nothing matched: with --failed this is an answer about the
+		// run ("it passed"), not a problem with the invocation.
+		if opt.Failed && opt.Job == "" {
+			a.errorf("rnv: run #%d has no failed jobs (%d job(s) in the run)", resolved.Selection.Run.RunNumber, len(jobs))
+		} else {
+			a.errorf("rnv: no jobs selected")
+			a.errorf("hint: list job names with `rnv jobs`")
+		}
 		return ExitUnavailable
 	}
 	// Buffer this command's stdout: the serial paths write a line at a time, so a
@@ -78,11 +85,13 @@ func (a *App) cmdLogs(ctx context.Context, opt Options, client *github.Client, s
 		// scanned as it lands while the remaining logs keep downloading:
 		// wall-clock becomes max(download, scan) instead of their sum. A single
 		// job has nothing to overlap, so it keeps the established path.
+		stop := a.beginRetrieval(len(selected))
 		res, err = a.printMatchesWhileFetching(ctx, matchOptions(opt), opt, selected,
 			func(onResult func(retrieval.JobResult)) (*retrieval.Result, error) {
 				retrOpt.OnResult = onResult
 				return retrieval.Fetch(ctx, client, store, resolved.Repo, run, selected, retrOpt)
 			})
+		stop()
 	} else {
 		res, err = a.retrieve(ctx, opt, client, store, resolved, selected)
 		if err == nil {
@@ -95,7 +104,7 @@ func (a *App) cmdLogs(ctx context.Context, opt Options, client *github.Client, s
 	if c := a.checkIncomplete(res); c != ExitOK {
 		return c
 	}
-	return a.checkConclusion(resolved, opt)
+	return a.checkConclusion(resolved, selected, opt)
 }
 
 // isCtxErr reports whether err is a context cancellation or deadline. Every
@@ -1151,7 +1160,12 @@ func (a *App) cmdExport(ctx context.Context, opt Options, client *github.Client,
 		return a.fail(err)
 	}
 	if len(selected) == 0 {
-		a.errorf("rnv: no jobs selected for export")
+		if opt.Failed && opt.Job == "" {
+			a.errorf("rnv: run #%d has no failed jobs to export (%d job(s) in the run)", resolved.Selection.Run.RunNumber, len(jobs))
+		} else {
+			a.errorf("rnv: no jobs selected for export")
+			a.errorf("hint: list job names with `rnv jobs`")
+		}
 		return ExitUnavailable
 	}
 	res, findings, truncated, err := a.retrieveWithFindings(ctx, opt, client, store, resolved, selected)
@@ -1192,7 +1206,7 @@ func (a *App) cmdExport(ctx context.Context, opt Options, client *github.Client,
 	if code := a.checkIncomplete(res); code != ExitOK {
 		return code
 	}
-	return a.checkConclusion(resolved, opt)
+	return a.checkConclusion(resolved, selected, opt)
 }
 
 // printExportSummary reports what an export wrote. The contract is fixed per

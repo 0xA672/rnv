@@ -2,19 +2,24 @@
 package cli
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/0xA672/rnv/internal/cache"
 	"github.com/0xA672/rnv/internal/discovery"
+	"github.com/0xA672/rnv/internal/fsutil"
 	"github.com/0xA672/rnv/internal/github"
 	"github.com/0xA672/rnv/internal/inspection"
 	"github.com/0xA672/rnv/internal/report"
@@ -179,7 +184,7 @@ func (a *App) RunContext(ctx context.Context, args []string) int {
 		case CommandJobs:
 			return a.cmdJobs(ctx, opt, client, store, resolved, jobs)
 		default:
-			return a.checkConclusion(resolved, opt)
+			return a.checkConclusion(resolved, jobs, opt)
 		}
 	}
 
@@ -291,7 +296,31 @@ func (a *App) loadJobs(ctx context.Context, c *github.Client, store *cache.Store
 
 func (a *App) refreshMostRecent() bool { return a.forceRefresh }
 
+// retrievalHintDelay is how long a retrieval may run silently before stderr
+// mentions it: shorter than a user's "is it stuck?" threshold, longer than the
+// cache-hit case that needs no message at all.
+const retrievalHintDelay = 800 * time.Millisecond
+
+// beginRetrieval schedules one "still retrieving" line on stderr if a
+// retrieval is still running after retrievalHintDelay, and returns a stop
+// function the caller invokes when it ends. Interactive stderr only: stdout
+// stays byte-identical for `--format json|llm`, and non-interactive consumers
+// (scripts, CI) get no extra chatter.
+func (a *App) beginRetrieval(n int) (stop func()) {
+	if a.verbose || a.IsTerminal == nil || !a.IsTerminal(a.Stderr) {
+		return func() {}
+	}
+	t := time.AfterFunc(retrievalHintDelay, func() {
+		// Not errorf: that flushes stdout, and a timer goroutine must never race
+		// the command that owns that writer.
+		fmt.Fprintf(a.Stderr, "rnv: retrieving %d job log(s)...\n", n)
+	})
+	return func() { t.Stop() }
+}
+
 func (a *App) retrieve(ctx context.Context, opt Options, c *github.Client, store *cache.Store, resolved discovery.Resolved, jobs []github.Job) (*retrieval.Result, error) {
+	stop := a.beginRetrieval(len(jobs))
+	defer stop()
 	return retrieval.Fetch(ctx, c, store, resolved.Repo, resolved.Selection.Run, jobs, retrieval.Options{
 		Concurrency: opt.Concurrency,
 		Refresh:     opt.Refresh,
@@ -304,6 +333,8 @@ func (a *App) retrieve(ctx context.Context, opt Options, c *github.Client, store
 // it is committed, so the scan overlaps the remaining downloads instead of
 // costing a second full pass over the logs afterwards.
 func (a *App) retrieveWithFindings(ctx context.Context, opt Options, c *github.Client, store *cache.Store, resolved discovery.Resolved, jobs []github.Job) (*retrieval.Result, map[int64][]inspection.Finding, map[int64]int, error) {
+	stop := a.beginRetrieval(len(jobs))
+	defer stop()
 	scan := newFindingsScan(ctx, opt)
 	res, err := retrieval.Fetch(ctx, c, store, resolved.Repo, resolved.Selection.Run, jobs, retrieval.Options{
 		Concurrency: opt.Concurrency,
@@ -338,14 +369,33 @@ func (a *App) buildReport(resolved discovery.Resolved, jobs []github.Job, result
 func (a *App) fail(err error) int {
 	code := exitCodeFor(err)
 	a.errorf("rnv: %v", err)
-	if errors.Is(err, discovery.ErrNoMatchingRun) {
+	// A switch, not a chain of ifs: a joined error would otherwise print every
+	// hint it happens to satisfy at once.
+	switch {
+	case errors.Is(err, discovery.ErrNoMatchingRun):
 		a.errorf("hint: the commit may not be pushed or CI did not run for it; try --branch, --workflow, --event, or pass a run ID")
-	}
-	if errors.Is(err, context.Canceled) {
+	case errors.Is(err, discovery.ErrNoMatchingJob):
+		a.errorf("hint: list job names with `rnv jobs`")
+	case errors.Is(err, discovery.ErrNoGitHubRemote):
+		a.errorf("hint: run rnv inside a git checkout, or pass --repo owner/name")
+	case errors.Is(err, discovery.ErrGitUnavailable):
+		a.errorf("hint: git is required to detect the repository; install git or pass --repo owner/name")
+	case errors.Is(err, discovery.ErrAmbiguousRun):
+		a.errorf("hint: pass a run ID, or narrow the selection with --workflow, --event or --branch")
+	case errors.Is(err, discovery.ErrAmbiguousRepo):
+		a.errorf("hint: several GitHub remotes match; pass --repo owner/name")
+	case errors.Is(err, context.Canceled):
 		a.errorf("hint: operation cancelled")
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
+	case errors.Is(err, context.DeadlineExceeded):
 		a.errorf("hint: raise --timeout for slow downloads")
+	}
+	// A near-miss job name is only useful after the listing above, so it is
+	// reported as its own line rather than folded into the error text.
+	var suggest interface{ Suggestion() string }
+	if errors.As(err, &suggest) {
+		if s := suggest.Suggestion(); s != "" {
+			a.errorf("rnv: did you mean %q?", s)
+		}
 	}
 	return code
 }
@@ -402,11 +452,16 @@ func (a *App) runCache(opt Options) int {
 	}
 	switch action {
 	case "clear":
+		// Measure first: "cleared" is a much better message with the amount.
+		prev, prevErr := store.Info()
 		if err := store.Clear(); err != nil {
 			a.errorf("rnv: %v", err)
 			return ExitFailure
 		}
 		fmt.Fprintf(a.Stdout, "%s at %s\n", st.Good("cleared cache"), dir)
+		if prevErr == nil && (prev.Files > 0 || prev.Bytes > 0) {
+			fmt.Fprintf(a.Stdout, "freed %s in %d file(s)\n", humanBytes(prev.Bytes), prev.Files)
+		}
 		return ExitOK
 	case "prune":
 		res, err := store.Prune(cache.PruneOptions{MaxBytes: opt.MaxSize, MaxAge: opt.MaxAge})
@@ -435,12 +490,26 @@ func (a *App) runCache(opt Options) int {
 			a.errorf("rnv: %v", err)
 			return ExitFailure
 		}
+		if opt.Format == FormatJSON {
+			return a.writeCacheInfoJSON(info)
+		}
 		fmt.Fprintf(a.Stdout, "%s %s\n", st.Bold("cache:"), info.Root)
 		fmt.Fprintf(a.Stdout, "runs:  %d\n", info.Runs)
 		fmt.Fprintf(a.Stdout, "files: %d\n", info.Files)
 		fmt.Fprintf(a.Stdout, "size:  %s\n", humanBytes(info.Bytes))
 		if info.Errors > 0 {
 			fmt.Fprintf(a.Stdout, "unreadable: %d entr(ies) skipped\n", info.Errors)
+		}
+		// Attribution only on request: it is a full walk, and the summary above
+		// is the answer for everyone else.
+		if opt.Verbose {
+			if sizes, err := repoBreakdown(dir); err == nil && len(sizes) > 0 {
+				sort.Slice(sizes, func(i, j int) bool { return sizes[i].Bytes > sizes[j].Bytes })
+				fmt.Fprintf(a.Stdout, "\nper repository:\n")
+				for _, s := range sizes {
+					fmt.Fprintf(a.Stdout, "  %s: %d runs, %d files, %s\n", s.Repo, s.Runs, s.Files, humanBytes(s.Bytes))
+				}
+			}
 		}
 		printf := func(format string, args ...any) { fmt.Fprintf(a.Stdout, format, args...) }
 		if info.Runs == 0 && info.Files == 0 {
@@ -450,6 +519,85 @@ func (a *App) runCache(opt Options) int {
 		}
 		return ExitOK
 	}
+}
+
+// repoSize is one repository's footprint in the cache.
+type repoSize struct {
+	Repo  string
+	Runs  int
+	Files int
+	Bytes int64
+}
+
+// repoBreakdown sizes every repository directory under the version root. It
+// is a full walk, so it runs only for `cache info --verbose`, where attribution
+// matters more than latency. Repo names are the sanitized on-disk forms
+// (non-canonical names carry a digest suffix by design).
+func repoBreakdown(root string) ([]repoSize, error) {
+	runsDir := filepath.Join(root, cache.Version)
+	owners, err := os.ReadDir(runsDir)
+	if err != nil {
+		return nil, err
+	}
+	var out []repoSize
+	for _, owner := range owners {
+		if !owner.IsDir() {
+			continue
+		}
+		repos, err := os.ReadDir(filepath.Join(runsDir, owner.Name()))
+		if err != nil {
+			continue
+		}
+		for _, repo := range repos {
+			if !repo.IsDir() {
+				continue
+			}
+			dir := filepath.Join(runsDir, owner.Name(), repo.Name())
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				continue
+			}
+			runs := 0
+			for _, e := range entries {
+				if e.IsDir() {
+					runs++
+				}
+			}
+			files, size, err := fsutil.DirSize(dir)
+			if err != nil {
+				continue
+			}
+			out = append(out, repoSize{Repo: owner.Name() + "/" + repo.Name(), Runs: runs, Files: files, Bytes: size})
+		}
+	}
+	return out, nil
+}
+
+// cacheInfoJSON is the machine-readable form of `cache info`. Field names are
+// short because this document exists to be polled by scripts.
+type cacheInfoJSON struct {
+	Cache string `json:"cache"`
+	Runs  int    `json:"runs"`
+	Files int    `json:"files"`
+	Bytes int64  `json:"bytes"`
+}
+
+// writeCacheInfoJSON emits the cache summary as a JSON document on stdout.
+// Socket-free and one line per field on purpose: a monitor can parse it without
+// depending on the text layout.
+func (a *App) writeCacheInfoJSON(info cache.Info) int {
+	data, err := json.MarshalIndent(cacheInfoJSON{
+		Cache: info.Root,
+		Runs:  info.Runs,
+		Files: info.Files,
+		Bytes: info.Bytes,
+	}, "", "  ")
+	if err != nil {
+		a.errorf("rnv: cannot render JSON: %v", err)
+		return ExitFailure
+	}
+	fmt.Fprintf(a.Stdout, "%s\n", data)
+	return ExitOK
 }
 
 // runUpdate implements `rnv update`. It resolves the target version (explicit
@@ -563,7 +711,14 @@ func versionSuffix(target string) string {
 	return " --target " + target
 }
 
+// errorf reports a diagnostic on stderr. Notes describe output that may still
+// be sitting in the logs command's buffered stdout, so that buffer is flushed
+// first: on a merged 2>&1 transcript each note then follows the body it
+// belongs to, instead of jumping ahead of it.
 func (a *App) errorf(format string, args ...any) {
+	if bw, ok := a.Stdout.(*bufio.Writer); ok {
+		_ = bw.Flush() // the command's deferred flush reports the real error
+	}
 	fmt.Fprintf(a.Stderr, format+"\n", args...)
 }
 

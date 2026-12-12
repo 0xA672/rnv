@@ -51,7 +51,7 @@ func (a *App) cmdShow(ctx context.Context, opt Options, client *github.Client, s
 	if code := a.checkIncomplete(res); code != ExitOK {
 		return code
 	}
-	return a.checkConclusion(resolved, opt)
+	return a.checkConclusion(resolved, jobs, opt)
 }
 
 // cmdJobs lists jobs without retrieving logs.
@@ -64,7 +64,7 @@ func (a *App) cmdJobs(_ context.Context, opt Options, _ *github.Client, _ *cache
 		if len(filtered) == 0 {
 			fmt.Fprintf(a.Stdout, "run #%d has no failed jobs\n", runNumberOf(resolved.Selection.Run))
 			fmt.Fprintf(a.Stdout, "%s\n", report.Style{Color: a.useColor(opt)}.Dim("All jobs passed or were skipped; use `rnv jobs` for the full list."))
-			return a.checkConclusion(resolved, opt)
+			return a.checkConclusion(resolved, jobs, opt)
 		}
 		jobs = filtered
 	}
@@ -76,11 +76,11 @@ func (a *App) cmdJobs(_ context.Context, opt Options, _ *github.Client, _ *cache
 			return ExitFailure
 		}
 		fmt.Fprintf(a.Stdout, "%s\n", data)
-		return a.checkConclusion(resolved, opt)
+		return a.checkConclusion(resolved, jobs, opt)
 	}
 	if opt.Format == FormatLLM {
 		rep.WriteLLM(a.Stdout)
-		return a.checkConclusion(resolved, opt)
+		return a.checkConclusion(resolved, jobs, opt)
 	}
 
 	st := report.Style{Color: a.useColor(opt)}
@@ -123,7 +123,7 @@ func (a *App) cmdJobs(_ context.Context, opt Options, _ *github.Client, _ *cache
 	} else {
 		fmt.Fprintf(a.Stdout, "%s\n", st.Dim("Inspect a log with `rnv logs --job <name>`; save the whole run with `rnv export`."))
 	}
-	return a.checkConclusion(resolved, opt)
+	return a.checkConclusion(resolved, jobs, opt)
 }
 
 // cmdJob inspects one job in detail.
@@ -162,7 +162,7 @@ func (a *App) cmdJob(ctx context.Context, opt Options, client *github.Client, st
 	if code := a.checkIncomplete(res); code != ExitOK {
 		return code
 	}
-	return a.checkConclusion(resolved, opt)
+	return a.checkConclusion(resolved, selected, opt)
 }
 
 func (a *App) printJobDetail(ctx context.Context, job github.Job, jr report.Job, logPath string, opt Options) {
@@ -340,15 +340,50 @@ func (a *App) checkIncomplete(res *retrieval.Result) int {
 	return ExitIncomplete
 }
 
-func (a *App) checkConclusion(resolved discovery.Resolved, opt Options) int {
+// checkConclusion enforces --check. jobs only feeds the diagnosis: naming the
+// failed jobs is what makes a CI exit code actionable from a transcript alone,
+// without re-running anything.
+func (a *App) checkConclusion(resolved discovery.Resolved, jobs []github.Job, opt Options) int {
 	if !opt.Check {
 		return ExitOK
 	}
-	if resolved.Selection.Run.Conclusion.Succeeded() {
+	run := resolved.Selection.Run
+	if run.Conclusion.Succeeded() {
 		return ExitOK
 	}
-	a.errorf("rnv: CI conclusion is %s (--check)", orUnknown(string(resolved.Selection.Run.Conclusion)))
+	msg := fmt.Sprintf("rnv: --check: run #%d failed (conclusion: %s",
+		runNumberOf(run), orUnknown(string(run.Conclusion)))
+	if failed := failedJobNames(jobs); len(failed) > 0 {
+		msg += "; failed jobs: " + strings.Join(failed, ", ")
+	}
+	a.errorf("%s)", msg)
 	return ExitFailure
+}
+
+// maxNamedFailures caps the failed-job list so a large matrix does not turn one
+// diagnostic line into a wall of names. The remainder is counted, not named,
+// because the count is known exactly.
+const maxNamedFailures = 5
+
+// failedJobNames returns the distinct names of jobs whose conclusion failed, in
+// API order, capped at maxNamedFailures.
+func failedJobNames(jobs []github.Job) []string {
+	var names []string
+	seen := make(map[string]bool, len(jobs))
+	for _, j := range jobs {
+		if !j.Conclusion.Failed() {
+			continue
+		}
+		if seen[j.Name] {
+			continue
+		}
+		seen[j.Name] = true
+		if len(names) == maxNamedFailures {
+			continue
+		}
+		names = append(names, j.Name)
+	}
+	return names
 }
 
 func runNumberOf(run github.Run) int64 {

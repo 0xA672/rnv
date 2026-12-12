@@ -1705,3 +1705,126 @@ func TestPrintMatchesWhileFetchingSkipsUnavailable(t *testing.T) {
 		t.Fatalf("available job did not print:\n%s", out.String())
 	}
 }
+
+// A near-miss job name keeps the pinned listing and adds the likely culprit.
+func TestJobNotFoundSuggestsName(t *testing.T) {
+	e := newTestEnv(t)
+	code, _, errOut := e.run("job", "test-window")
+	if code != ExitUnavailable {
+		t.Fatalf("exit = %d, want %d (stderr %s)", code, ExitUnavailable, errOut)
+	}
+	for _, want := range []string{"available jobs", `did you mean "test-windows"?`} {
+		if !strings.Contains(errOut, want) {
+			t.Fatalf("stderr missing %q:\n%s", want, errOut)
+		}
+	}
+}
+
+// --check must say which jobs failed, so a CI transcript is diagnosable without
+// re-running anything.
+func TestCheckNamesFailedJobs(t *testing.T) {
+	e := newTestEnv(t)
+	code, _, errOut := e.run("101", "--check")
+	if code != ExitFailure {
+		t.Fatalf("exit = %d, want %d (stderr %s)", code, ExitFailure, errOut)
+	}
+	for _, want := range []string{"--check", "test-windows"} {
+		if !strings.Contains(errOut, want) {
+			t.Fatalf("stderr missing %q:\n%s", want, errOut)
+		}
+	}
+}
+
+// An empty --failed selection is an answer about the run ("it passed"), so it
+// says that instead of a bare "no jobs selected".
+func TestEmptySelectionExplainsWhy(t *testing.T) {
+	e := newTestEnv(t)
+	// Run 101 exists (so selection succeeds) but every job in it succeeded:
+	// --failed then has nothing to print, and saying so is an answer about the
+	// run rather than a fault in the invocation.
+	e.gh.jobs = []github.Job{{ID: 1, Name: "test-linux", Status: "completed", Conclusion: "success"}}
+	code, _, errOut := e.run("logs", "--failed")
+	if code != ExitUnavailable {
+		t.Fatalf("exit = %d, want %d (stderr %s)", code, ExitUnavailable, errOut)
+	}
+	if !strings.Contains(errOut, "no failed jobs") {
+		t.Fatalf("stderr = %s", errOut)
+	}
+	// A selection emptied by --job instead points at the job list.
+	code, _, errOut = e.run("logs", "--job", "test-linux", "--failed")
+	if code != ExitUnavailable || !strings.Contains(errOut, "rnv jobs") {
+		t.Fatalf("exit = %d, stderr = %s", code, errOut)
+	}
+}
+
+// `cache clear` reports what it freed, and an empty cache prints no amount.
+func TestCacheClearReportsFreed(t *testing.T) {
+	e := newTestEnv(t)
+	if code, _, errOut := e.run(); code != ExitOK {
+		t.Fatalf("warm-up run failed: %s", errOut)
+	}
+	code, out, errOut := e.run("cache", "clear")
+	if code != ExitOK {
+		t.Fatalf("cache clear: %d %s", code, errOut)
+	}
+	if !strings.Contains(out, "cleared cache") || !strings.Contains(out, "freed ") {
+		t.Fatalf("cache clear output:\n%s", out)
+	}
+	// Second clear: nothing left, so no misleading "freed 0 B" line.
+	_, out, _ = e.run("cache", "clear")
+	if strings.Contains(out, "freed ") {
+		t.Fatalf("empty clear reported a freed amount:\n%s", out)
+	}
+}
+
+// A cache monitor can poll the summary as a document.
+func TestCacheInfoJSON(t *testing.T) {
+	e := newTestEnv(t)
+	if code, _, errOut := e.run(); code != ExitOK {
+		t.Fatalf("warm-up run failed: %s", errOut)
+	}
+	code, out, errOut := e.run("cache", "info", "--format", "json")
+	if code != ExitOK {
+		t.Fatalf("cache info --format json: %d %s", code, errOut)
+	}
+	var doc struct {
+		Cache string `json:"cache"`
+		Runs  int    `json:"runs"`
+		Files int    `json:"files"`
+		Bytes int64  `json:"bytes"`
+	}
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatalf("stdout is not a JSON document (%v):\n%s", err, out)
+	}
+	if doc.Cache == "" || doc.Runs == 0 || doc.Bytes == 0 {
+		t.Fatalf("incomplete document: %+v", doc)
+	}
+	// The document form belongs to info only.
+	if code, _, _ := e.run("cache", "clear", "--format", "json"); code != ExitUsage {
+		t.Fatalf("cache clear --format json exit = %d, want %d", code, ExitUsage)
+	}
+}
+
+// --max-size accepts human units; a bad unit teaches the accepted form.
+func TestMaxSizeAcceptsUnits(t *testing.T) {
+	e := newTestEnv(t)
+	if code, _, errOut := e.run(); code != ExitOK {
+		t.Fatalf("warm-up run failed: %s", errOut)
+	}
+	for _, size := range []string{"1.5GiB", "512MiB", "10M", "1000000000"} {
+		code, out, errOut := e.run("cache", "prune", "--max-size", size)
+		if code != ExitOK {
+			t.Fatalf("--max-size %s: exit = %d (stderr %s)", size, code, errOut)
+		}
+		if !strings.Contains(out, "runs:") {
+			t.Fatalf("--max-size %s: output:\n%s", size, out)
+		}
+	}
+	code, _, errOut := e.run("cache", "prune", "--max-size", "10x")
+	if code != ExitUsage {
+		t.Fatalf("--max-size 10x: exit = %d, want %d", code, ExitUsage)
+	}
+	if !strings.Contains(errOut, `invalid size "10x"`) || !strings.Contains(errOut, "10MiB") {
+		t.Fatalf("stderr does not teach the format: %s", errOut)
+	}
+}

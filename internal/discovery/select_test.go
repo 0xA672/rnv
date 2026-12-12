@@ -135,3 +135,30 @@ func TestSelectJobs(t *testing.T) {
 		t.Fatalf("case-insensitive match failed: %v", err)
 	}
 }
+
+// A missing job name is answered with the name that was probably meant, but
+// only when the distance is small enough to be useful.
+func TestJobNotFoundSuggestion(t *testing.T) {
+	jobs := []github.Job{
+		{ID: 1, Name: "test-linux"},
+		{ID: 2, Name: "test-windows"},
+		{ID: 3, Name: "deploy"},
+	}
+	cases := []struct{ want, suggest string }{
+		{"test-window", "test-windows"},  // a truncated name
+		{"test-windwos", "test-windows"}, // a transposition
+		{"deply", "deploy"},              // a dropped letter
+		{"totally-different", ""},
+		{"99", ""}, // a numeric key is an ID, not a near-miss name
+	}
+	for _, tc := range cases {
+		_, err := SelectJobs(jobs, JobFilter{Name: tc.want})
+		var nf *JobNotFoundError
+		if !errors.As(err, &nf) {
+			t.Fatalf("%s: err = %v, want JobNotFoundError", tc.want, err)
+		}
+		if got := nf.Suggestion(); got != tc.suggest {
+			t.Fatalf("%s: suggestion = %q, want %q", tc.want, got, tc.suggest)
+		}
+	}
+}

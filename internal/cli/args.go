@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -418,9 +419,9 @@ func setValue(opt *Options, name, val string) error {
 		}
 		opt.Findings = FindingsScope(v)
 	case "max-size":
-		n, err := strconv.ParseInt(val, 10, 64)
-		if err != nil || n < 0 {
-			return fmt.Errorf("--max-size expects a non-negative byte count, got %q", val)
+		n, err := parseByteSize(val)
+		if err != nil {
+			return fmt.Errorf("--max-size: %w", err)
 		}
 		opt.MaxSize = n
 	case "max-age":
@@ -505,6 +506,60 @@ func parseDuration(v string) (time.Duration, error) {
 		return 0, fmt.Errorf("--timeout expects a duration such as 90s or 5m, got %q", v)
 	}
 	return d, nil
+}
+
+// sizeUnits maps a --max-size suffix to its multiplier. Every suffix is a
+// power of 1024: the tool reports sizes with humanBytes (KiB/MiB/GiB), so the
+// input side uses the same scale instead of mixing decimal and binary units.
+var sizeUnits = map[string]int64{
+	"":    1,
+	"b":   1,
+	"k":   1 << 10,
+	"ki":  1 << 10,
+	"kb":  1 << 10,
+	"kib": 1 << 10,
+	"m":   1 << 20,
+	"mi":  1 << 20,
+	"mb":  1 << 20,
+	"mib": 1 << 20,
+	"g":   1 << 30,
+	"gi":  1 << 30,
+	"gb":  1 << 30,
+	"gib": 1 << 30,
+	"t":   1 << 40,
+	"ti":  1 << 40,
+	"tb":  1 << 40,
+	"tib": 1 << 40,
+}
+
+// parseByteSize parses a byte count with an optional unit: "1000000000",
+// "512MiB", "1.5GiB", "10M". The unit is binary throughout, and a bare number
+// is bytes.
+func parseByteSize(v string) (int64, error) {
+	s := strings.TrimSpace(v)
+	if s == "" {
+		return 0, fmt.Errorf("invalid size %q: use bytes or a unit like 10MiB", v)
+	}
+	i := 0
+	for i < len(s) && (s[i] >= '0' && s[i] <= '9' || s[i] == '.') {
+		i++
+	}
+	num, unit := s[:i], strings.ToLower(strings.TrimSpace(s[i:]))
+	mult, ok := sizeUnits[unit]
+	if num == "" || !ok {
+		return 0, fmt.Errorf("invalid size %q: use bytes or a unit like 10MiB", v)
+	}
+	// ParseFloat accepts "1.5" and "1e9" alike; a bare power-of-ten literal with
+	// no unit is still exact in float64 for every realistic cache size.
+	n, err := strconv.ParseFloat(num, 64)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("invalid size %q: use bytes or a unit like 10MiB", v)
+	}
+	bytes := n * float64(mult)
+	if bytes > float64(math.MaxInt64) {
+		return 0, fmt.Errorf("size %q is too large", v)
+	}
+	return int64(bytes), nil
 }
 
 func (o *Options) normalize() error {
@@ -605,6 +660,16 @@ func (o *Options) normalize() error {
 				return fmt.Errorf("--max-size and --max-age only apply to `cache prune`")
 			}
 		}
+		// `cache` is text-only except for the summary document: a monitor can
+		// poll `cache info --format json` without scraping the text layout.
+		if o.Format != FormatText {
+			if o.Format != FormatJSON {
+				return fmt.Errorf("--format %s is not supported for cache; use text, or json for `cache info`", o.Format)
+			}
+			if o.Positional[0] != "info" {
+				return fmt.Errorf("--format json is supported for `cache info` only")
+			}
+		}
 	}
 
 	if o.Grep != "" {
@@ -645,16 +710,19 @@ Usage:
   rnv job <name|id>           Inspect one job
   rnv logs [flags]            Print retrieved job logs
   rnv export [flags]          Write a complete report directory
-  rnv cache [info|clear]      Inspect or clear the local cache
+  rnv cache [info|clear|prune]  Inspect, clear or prune the local cache
   rnv update [version]        Update rnv itself (latest published by default)
   rnv help                    Print this help text
 
 Examples:
   rnv                                   Summarize the latest run on this branch
   rnv 12345678                          Summarize a specific run
+  rnv 12345678 --format json            Machine-readable summary on stdout
   rnv jobs --failed                     List only the jobs that failed
+  rnv job test-windows                  Steps, findings and log tail for one job
   rnv logs --failed --limit 200         Read failing logs, capped at 200 lines
   rnv logs --grep "error|timeout"       Search every log for either word
+  rnv logs --grep "panic" --context 3   Search with three lines of context
   rnv export -o /tmp/ci --format llm    Save a report and print it as LLM evidence
   rnv cache prune --max-age 168h        Drop runs untouched for a week
   rnv update                              Update to the latest published version
@@ -693,11 +761,14 @@ Export:
   --force                Replace an existing export target
 
 Cache:
-  rnv cache info         Summarize the cache
+  rnv cache info         Summarize the cache (--format json for a document)
   rnv cache clear        Remove every cached entry
   rnv cache prune        Evict oldest runs and drop orphaned log bodies
-  --max-size <bytes>     Reduce the cache to this size, oldest first
+  --max-size <size>      Reduce the cache to this size, oldest first: bytes or
+                         a unit such as 512MiB or 1.5GiB
   --max-age <duration>   Remove runs not touched for this long, e.g. 168h
+  --verbose              With cache info, also break the size down per
+                         repository (a full walk)
 
 Update:
   --target <version>     Install a specific version instead of the latest
@@ -725,8 +796,13 @@ Environment:
   NO_COLOR                 Disable color
 
 Exit codes:
-  0 success   1 operational failure   2 invalid arguments   3 authentication
-  4 run or logs unavailable            5 network or API       6 incomplete retrieval
+  0   success (--check: CI passed)
+  1   runtime failure (--check: CI failed)
+  2   usage error
+  3   authentication failure
+  4   unavailable: no run or job matched, ambiguous selection, no GitHub remote
+  5   network, rate limit, or --timeout exceeded
+  6   incomplete log retrieval
   130 interrupted (Ctrl-C)
 `
 }

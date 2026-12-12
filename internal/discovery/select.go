@@ -215,6 +215,91 @@ func (e *JobNotFoundError) Error() string {
 
 func (e *JobNotFoundError) Is(target error) bool { return target == ErrNoMatchingJob }
 
+// maxSuggestionDistance bounds how far a typed name may be from a real one
+// before suggesting it stops being helpful.
+const maxSuggestionDistance = 3
+
+// Suggestion returns the job name the user most likely meant, or "" when
+// nothing is close enough. The order is: a prefix either way (a truncated or
+// over-long name), then the closest name within maxSuggestionDistance edits.
+// A purely numeric key is a job ID, so no name is suggested for it.
+func (e *JobNotFoundError) Suggestion() string {
+	want := strings.ToLower(strings.TrimSpace(e.Want))
+	if want == "" {
+		return ""
+	}
+	if _, err := strconv.ParseInt(want, 10, 64); err == nil {
+		return ""
+	}
+	// A prefix match is the common typo (test-window for test-windows), and it
+	// is more informative than an equal edit distance elsewhere.
+	bestPrefix := ""
+	for _, j := range e.Jobs {
+		name := strings.ToLower(j.Name)
+		if name == "" {
+			continue
+		}
+		if strings.HasPrefix(name, want) || strings.HasPrefix(want, name) {
+			if bestPrefix == "" || len(j.Name) < len(bestPrefix) {
+				bestPrefix = j.Name
+			}
+		}
+	}
+	if bestPrefix != "" {
+		return bestPrefix
+	}
+	best, bestDist := "", maxSuggestionDistance+1
+	for _, j := range e.Jobs {
+		if j.Name == "" {
+			continue
+		}
+		if d := editDistance(want, strings.ToLower(j.Name)); d < bestDist {
+			best, bestDist = j.Name, d
+		}
+	}
+	if bestDist <= maxSuggestionDistance {
+		return best
+	}
+	return ""
+}
+
+// editDistance is the Levenshtein distance between a and b, computed with two
+// rows: the job names of one run are few and short, so the plain dynamic
+// programming form is the right one here.
+func editDistance(a, b string) int {
+	ra, rb := []rune(a), []rune(b)
+	if len(ra) == 0 {
+		return len(rb)
+	}
+	prev := make([]int, len(rb)+1)
+	cur := make([]int, len(rb)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(ra); i++ {
+		cur[0] = i
+		for j := 1; j <= len(rb); j++ {
+			cost := 1
+			if ra[i-1] == rb[j-1] {
+				cost = 0
+			}
+			cur[j] = min3(prev[j]+1, cur[j-1]+1, prev[j-1]+cost)
+		}
+		prev, cur = cur, prev
+	}
+	return prev[len(rb)]
+}
+
+func min3(a, b, c int) int {
+	if b < a {
+		a = b
+	}
+	if c < a {
+		a = c
+	}
+	return a
+}
+
 // AmbiguousJobError means several jobs share the requested name.
 type AmbiguousJobError struct{ Jobs []github.Job }
 
