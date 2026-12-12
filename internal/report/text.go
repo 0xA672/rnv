@@ -139,6 +139,37 @@ func (r *Report) WriteText(w io.Writer, st Style) {
 		printf("  %s %s\n", st.paint(ansiYellow, "!"), warn)
 	}
 
+	if r.Profile != "" {
+		printf("\n%s\n", st.paint(ansiBold, "Diagnostics (profile: "+r.Profile+")"))
+		if len(r.Diagnostics) == 0 {
+			printf("  %s\n", st.paint(ansiDim, "none retained"))
+		}
+		const maxDiagnosticLines = 40
+		shown := 0
+		for _, d := range r.Diagnostics {
+			if shown >= maxDiagnosticLines {
+				printf("  %s\n", st.paint(ansiDim, "… more results retained (see `rnv --format llm` or `rnv export`)"))
+				break
+			}
+			printf("  %s\n", st.paint(ansiDim, fmt.Sprintf("%s line %d (%s)", d.Job, d.StartLine, d.Kind)))
+			for _, line := range d.Lines {
+				if shown >= maxDiagnosticLines {
+					break
+				}
+				printf("    %s\n", truncate(stripControl(line), 200))
+				shown++
+			}
+			if d.Repeat > 0 && shown < maxDiagnosticLines {
+				printf("    %s\n", st.paint(ansiDim, fmt.Sprintf("… repeated %d more time(s)", d.Repeat)))
+			}
+		}
+		if f := r.Filtering; f != nil && f.Filtered() {
+			printf("  %s\n", st.paint(ansiDim, fmt.Sprintf(
+				"kept %d of %d line(s); %d progress and %d other line(s) omitted. Use `--profile full` or the log files for the raw bytes.",
+				f.KeptLines, f.TotalLines, f.DroppedProgress, f.DroppedOther)))
+		}
+	}
+
 	if findings := r.Findings(); len(findings) > 0 {
 		printf("\n%s\n", st.paint(ansiBold, "Errors (heuristic)"))
 		shown := 0

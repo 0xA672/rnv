@@ -130,6 +130,49 @@ type Report struct {
 	Retrieval        RetrievalStatus `json:"retrieval"`
 	Jobs             []Job           `json:"jobs"`
 	Warnings         []string        `json:"warnings,omitempty"`
+	// Profile names the rendered view the diagnostics were extracted with. It is
+	// empty when the report is a metadata-only view (profile full), so the
+	// artifact says nothing it did not do.
+	Profile string `json:"profile,omitempty"`
+	// Diagnostics are the retained result blocks: diagnostics with their
+	// location and snippet, verdicts, failing tests and benchmark numbers, in
+	// job order and log order.
+	Diagnostics []Diagnostic `json:"diagnostics,omitempty"`
+	// Filtering records what the profile omitted, so a filtered artifact can say
+	// so instead of looking complete.
+	Filtering *Filtering `json:"filtering,omitempty"`
+}
+
+// Diagnostic is one retained block of a job log.
+type Diagnostic struct {
+	Job  string `json:"job"`
+	Kind string `json:"kind"`
+	// StartLine is the 1-based line number of Lines[0] in the job log.
+	StartLine int `json:"start_line"`
+	// Lines are verbatim log lines, in order.
+	Lines []string `json:"lines"`
+	// Repeat counts identical consecutive blocks collapsed into this one.
+	Repeat int `json:"repeat,omitempty"`
+	// Source is the report-relative log file, when the report was exported.
+	Source string `json:"source,omitempty"`
+}
+
+// Filtering is the honest accounting of a profile render.
+type Filtering struct {
+	TotalLines         int `json:"total_lines"`
+	KeptLines          int `json:"kept_lines"`
+	DroppedProgress    int `json:"dropped_progress"`
+	DroppedOther       int `json:"dropped_other"`
+	Collapsed          int `json:"collapsed"`
+	WarningsSuppressed int `json:"warnings_suppressed"`
+	BlocksCapped       int `json:"blocks_capped"`
+	LinesCapped        int `json:"lines_capped"`
+}
+
+// Filtered reports whether the render differs from the retrieved logs.
+func (f Filtering) Filtered() bool {
+	return f.DroppedProgress > 0 || f.DroppedOther > 0 || f.Collapsed > 0 ||
+		f.WarningsSuppressed > 0 || f.BlocksCapped > 0 || f.LinesCapped > 0
 }
 
 // Input collects everything needed to build a report.
@@ -142,6 +185,14 @@ type Input struct {
 	// line limit and were matched on a prefix only, so a "no errors" conclusion
 	// can be qualified rather than implying a clean log.
 	TruncatedLines map[int64]int
+	// Profile is the rendered view (results, bench, progress). Empty or "full"
+	// means no diagnostics section is emitted: the report is metadata only,
+	// exactly as before profiles existed.
+	Profile string
+	// Diagnostics maps job IDs to the retained result blocks, in log order.
+	Diagnostics map[int64][]inspection.Block
+	// Filtering maps job IDs to what the profile omitted for that log.
+	Filtering map[int64]inspection.ProfileStats
 	// LogFiles maps job IDs to report-relative log paths, when exported.
 	LogFiles map[int64]string
 	Now      time.Time
@@ -230,6 +281,37 @@ func Build(in Input) *Report {
 			r.Warnings = append(r.Warnings, fmt.Sprintf(
 				"%s: %d line(s) longer than %d bytes were evaluated on a prefix only; errors past the prefix are not found",
 				gj.Name, n, inspection.DefaultMaxLineBytes))
+		}
+		if in.Profile != "" && in.Profile != string(inspection.ProfileFull) {
+			r.Profile = in.Profile
+			if r.Filtering == nil {
+				r.Filtering = &Filtering{}
+			}
+			if stats, ok := in.Filtering[gj.ID]; ok {
+				r.Filtering.TotalLines += stats.TotalLines
+				r.Filtering.KeptLines += stats.KeptLines
+				r.Filtering.DroppedProgress += stats.DroppedProgress
+				r.Filtering.DroppedOther += stats.DroppedOther
+				r.Filtering.Collapsed += stats.Collapsed
+				r.Filtering.WarningsSuppressed += stats.WarningsSuppressed
+				r.Filtering.BlocksCapped += stats.BlocksCapped
+				r.Filtering.LinesCapped += stats.LinesCapped
+			}
+			// Iterating the job list (not the diagnostics map) makes the order
+			// job order, and therefore the artifact deterministic.
+			for _, b := range in.Diagnostics[gj.ID] {
+				d := Diagnostic{
+					Job:       gj.Name,
+					Kind:      string(b.Kind),
+					StartLine: b.Start,
+					Lines:     b.Lines,
+					Repeat:    b.Repeat,
+				}
+				if j.LogFile != "" {
+					d.Source = j.LogFile
+				}
+				r.Diagnostics = append(r.Diagnostics, d)
+			}
 		}
 		r.Jobs = append(r.Jobs, j)
 	}

@@ -133,9 +133,120 @@ func (c ctxReader) Read(p []byte) (int, error) {
 // note and the remaining jobs are still printed.
 func (a *App) printJobLogs(ctx context.Context, opt Options, results []retrieval.JobResult) error {
 	if opt.GrepRe == nil {
+		if opt.Profile != inspection.ProfileFull {
+			return a.printProfileLogs(ctx, opt, results)
+		}
 		return a.printRawLogs(ctx, opt, results)
 	}
 	return a.printMatchLogs(ctx, opt, results)
+}
+
+// printProfileLogs prints each job's retained result blocks instead of the raw
+// stream. The profile is a rendering view: the cached log and the exported
+// jobs/*.log are untouched, and --profile full always recovers every byte.
+//
+// Every job reports what was filtered, because a filtered artifact that looks
+// complete is worse than no filter at all: the counts and the --profile full
+// escape hatch are printed on stderr, where they cannot contaminate stdout.
+func (a *App) printProfileLogs(ctx context.Context, opt Options, results []retrieval.JobResult) error {
+	multiple := len(results) > 1
+	popt := inspection.ProfileOptions{
+		Profile: opt.Profile,
+		Keep:    opt.KeepRules,
+		Drop:    opt.DropRules,
+		MaxLine: inspection.DefaultMaxLineBytes,
+	}
+	for _, res := range results {
+		if a.noteUnavailable(res) {
+			continue
+		}
+		if multiple {
+			fmt.Fprintf(a.Stdout, "===== job: %s (%s) =====\n", report.OneLine(res.Job.Name), res.Job.Conclusion)
+		}
+		if code := a.printProfileLog(ctx, opt, popt, res); code != nil {
+			return code
+		}
+		if multiple {
+			fmt.Fprintln(a.Stdout)
+		}
+	}
+	return nil
+}
+
+// printProfileLog renders one job through the profile and reports the filtering.
+func (a *App) printProfileLog(ctx context.Context, opt Options, popt inspection.ProfileOptions, res retrieval.JobResult) error {
+	f, ok := a.openLog(res)
+	if !ok {
+		return nil
+	}
+	defer f.Close()
+
+	job := report.OneLine(res.Job.Name)
+	emitted := 0
+	capped := false
+	stats, err := inspection.StreamProfile(ctx, f, popt, func(l inspection.KeptLine) error {
+		if opt.Limit > 0 && emitted >= opt.Limit {
+			capped = true
+			return errStopRendering
+		}
+		if _, werr := fmt.Fprintf(a.Stdout, "%s\n", l.Text); werr != nil {
+			return werr
+		}
+		emitted++
+		return nil
+	})
+	if err != nil && !errors.Is(err, errStopRendering) {
+		if isCtxErr(err) {
+			return err
+		}
+		a.errorf("rnv: cannot read log for %s: %v", job, err)
+		return nil
+	}
+	if stats.TruncatedLines > 0 {
+		a.reportLongLines(res, stats.TruncatedLines)
+	}
+	if capped {
+		a.errorf("rnv: truncated %s: showing the first %d result line(s) (more remain); full log: %s",
+			job, opt.Limit, res.Path)
+	}
+	if line := profileNote(job, popt.Profile, stats, res.Path); line != "" {
+		a.errorf("%s", line)
+	}
+	return nil
+}
+
+// profileNote is the honest accounting line for a filtered job. It names what
+// was omitted, what was collapsed and where the raw bytes are, so a reader can
+// tell "nothing failed" from "nothing was kept".
+func profileNote(job string, profile inspection.Profile, stats inspection.ProfileStats, path string) string {
+	if !stats.Filtered() {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "rnv: %s: profile %s kept %d of %d line(s)", job, profile, stats.KeptLines, stats.TotalLines)
+	if stats.DroppedProgress > 0 {
+		fmt.Fprintf(&b, ", omitted %d progress line(s)", stats.DroppedProgress)
+	}
+	if stats.DroppedOther > 0 {
+		fmt.Fprintf(&b, ", omitted %d other line(s)", stats.DroppedOther)
+	}
+	if stats.Collapsed > 0 {
+		fmt.Fprintf(&b, ", collapsed %d identical result(s)", stats.Collapsed)
+	}
+	if stats.WarningsSuppressed > 0 {
+		fmt.Fprintf(&b, ", suppressed %d warning(s) past the cap", stats.WarningsSuppressed)
+	}
+	if stats.BlocksCapped > 0 {
+		fmt.Fprintf(&b, ", split %d oversized block(s)", stats.BlocksCapped)
+	}
+	if stats.LinesCapped > 0 {
+		fmt.Fprintf(&b, ", dropped %d result line(s) past the per-log cap", stats.LinesCapped)
+	}
+	b.WriteString("; use --profile full or the log file for the raw bytes")
+	if path != "" {
+		fmt.Fprintf(&b, " (%s)", path)
+	}
+	return b.String()
 }
 
 // matchSlot tracks one job in the pipelined grep: the download's result, the
@@ -1168,11 +1279,11 @@ func (a *App) cmdExport(ctx context.Context, opt Options, client *github.Client,
 		}
 		return ExitUnavailable
 	}
-	res, findings, truncated, err := a.retrieveWithFindings(ctx, opt, client, store, resolved, selected)
+	res, findings, truncated, blocks, filtering, err := a.retrieveWithFindings(ctx, opt, client, store, resolved, selected)
 	if err != nil {
 		return a.fail(err)
 	}
-	rep := a.buildReport(resolved, selected, res.Jobs, findings, truncated)
+	rep := a.buildReportWithProfile(resolved, selected, res.Jobs, findings, truncated, blocks, filtering)
 
 	target := opt.Out
 	if target == "" {

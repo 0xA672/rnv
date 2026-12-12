@@ -142,6 +142,14 @@ rnv logs --failed
 rnv logs --job test-windows
 rnv logs --grep 'error' --context 10
 
+# Results instead of trajectory: diagnostics, verdicts, test and bench numbers
+rnv logs --profile results
+rnv --format llm --profile results
+
+# Subscribe to a run: wait for it to appear, finish, then report
+rnv wait --check --format llm
+rnv wait 123456789 --poll-interval 30s
+
 # Write a complete report
 rnv export
 rnv export --failed -o ./failure-report/
@@ -276,6 +284,99 @@ Other rules:
 
 ---
 
+## Profiles: results versus trajectory
+
+Every build log interleaves two streams, and only one of them is a *result*.
+
+- **Trajectory** is per-unit progress: `Compiling foo v0.1.0`, `Fresh bar v0.2.0`,
+  `[ 37%] Building CXX object …`, `> Task :compileJava`, `go: downloading …`. It is true
+  only while the build runs, and it carries no decision.
+- **Results** are what is still true when the process exits: diagnostics (errors *and*
+  warnings, kept as whole blocks with their `--> file:line:col`, snippet and `help:`),
+  verdicts (`Finished \`dev\` profile in 12.34s`, `error: could not compile`,
+  `make: *** … Error 2`, `ninja: build stopped`, `BUILD FAILED`, `test result:`), test and
+  benchmark outcomes (failing test names with their captured output, `ns/op`,
+  criterion `time: [...]`), and the provenance the report already emits.
+
+`--profile` selects which of those a *rendered* view contains:
+
+| Profile | Keeps | Drops |
+|---|---|---|
+| `full` (default) | every line | nothing — the raw log view |
+| `results` | diagnostics, warnings, verdicts, test and bench outcomes | progress and other chatter |
+| `progress` | results plus progress lines | other chatter |
+| `bench` | benchmark numbers, failures, verdicts | warnings, progress, other chatter |
+
+The rules that make the filter trustworthy:
+
+- **Keep beats drop.** A line matched by a keep rule is never dropped, and once a keep
+  line opens a block nothing inside that block is dropped either — so a failing test's
+  captured stdout survives whatever it happens to contain. `TestDropNeverSuppressesAKeep`
+  proves it for every keep class, and `TestProfileGateCoversEveryKeepRule` proves the
+  fast-path gate cannot hide a rule.
+- **Blocks, not lines.** A rustc diagnostic is a block: keeping `error[E0425]: …` without
+  its location, snippet and help line would be data loss.
+- **Bounded and counted.** Identical consecutive results collapse to one block with a
+  `×N` count, unique warnings are capped, oversized blocks are split, and the artifact
+  states exactly what it omitted.
+- **A view, never the evidence.** Retrieval, findings, the cache and `export`'s verbatim
+  `jobs/*.log` are untouched. `--profile full` always recovers every byte, and the
+  filtering note names that escape hatch.
+
+```bash
+rnv logs --profile results           # diagnostics only
+rnv --format llm --profile results   # agent hand-off: verdict + file:line + failures
+rnv logs --profile bench             # benchmark tables and what failed
+rnv --keep 'MY HARNESS' --drop 'noise'   # project-specific rules (a line kept is never dropped)
+rnv --format llm --profile results --max-output-bytes 256KiB   # fit a context window
+```
+
+`rnv wait` defaults to `results`; every other command defaults to `full`, so nothing that
+worked before changes shape. Truncation of a capped report is announced on stderr.
+
+---
+
+## Waiting for a run
+
+`rnv wait` (aliases `follow`, `subscribe`) is polling with good manners: a webhook
+receiver would be a different product surface.
+
+```bash
+rnv wait                            # the run for this commit or branch
+rnv wait 123456789                  # one specific run
+rnv wait --failed --format llm      # wait for the latest failed run, emit evidence
+rnv wait --check                    # exit 1 if the run failed, 0 if it passed
+rnv wait --poll-interval 30s --timeout 45m
+```
+
+Semantics:
+
+1. The run is resolved with the same selection flags every other command uses
+   (`--repo/--branch/--commit/--workflow/--event/--failed/--attempt`, or an explicit ID).
+2. If no run matches *yet* — the just-pushed case — it keeps polling until one appears.
+3. It then polls the run's status until it is terminal, reporting transitions on stderr
+   (interactive stderr only, so a piped invocation stays byte-identical for `json`/`llm`).
+4. On completion it retrieves, rescans and reports with `results` as the default profile,
+   reusing the same `retrieveWithFindings → buildReport → writeReport` path as `rnv`.
+
+Rules:
+
+- **Idempotent.** An already-completed run reports immediately, so a script can call
+  `rnv wait` unconditionally after pushing.
+- **No deadline by default.** The global `--timeout` default (120s) would kill a
+  legitimate wait, so `wait` has no overall deadline unless `--timeout` is given
+  explicitly; the per-request timeout still applies, so a hung connection cannot block it.
+- Ctrl-C exits `130` (interrupted); an explicit deadline expires with `5` (network).
+- One status request per interval through the client's existing rate-limit handling:
+  `Retry-After` and `X-RateLimit-Reset` are honoured, and a wait longer than the cap
+  becomes a rate-limit error rather than a hang.
+
+```bash
+rnv wait --format llm | agent      # the whole hand-off: verdict, diagnostics, provenance
+```
+
+---
+
 ## Report layout
 
 ```text
@@ -316,6 +417,10 @@ Export rules:
 
 - Files under `jobs/` are the authoritative evidence and are never rewritten. They are
   written from a stream, so exporting a large run does not buffer logs in memory.
+- With a profile other than `full`, `metadata.json` and `summary.md` also carry the
+  retained result blocks and the filtering accounting. Both are additive fields
+  (`"profile"`, `"diagnostics"`, `"filtering"`), so `schema_version` stays `1` and an
+  existing consumer keeps working; the job logs themselves are never filtered.
 - `summary.md`, `metadata.json` and `full.log` are derived and say so; `full.log` is
   streamed from the exported job files rather than built in memory.
 - Job names are slugified to safe file names; suffix collisions are resolved by probing

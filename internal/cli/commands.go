@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"sync"
@@ -25,16 +26,18 @@ func (a *App) cmdShow(ctx context.Context, opt Options, client *github.Client, s
 		res       *retrieval.Result
 		findings  map[int64][]inspection.Finding
 		truncated map[int64]int
+		blocks    map[int64][]inspection.Block
+		filtering map[int64]inspection.ProfileStats
 	)
 	if !opt.NoLogs {
 		var err error
-		res, findings, truncated, err = a.retrieveWithFindings(ctx, opt, client, store, resolved, jobs)
+		res, findings, truncated, blocks, filtering, err = a.retrieveWithFindings(ctx, opt, client, store, resolved, jobs)
 		if err != nil {
 			return a.fail(err)
 		}
 		results = res.Jobs
 	}
-	rep := a.buildReport(resolved, jobs, results, findings, truncated)
+	rep := a.buildReportWithProfile(resolved, jobs, results, findings, truncated, blocks, filtering)
 	if !a.jobsCachedAt.IsZero() && opt.Format == FormatText {
 		age := time.Since(a.jobsCachedAt)
 		if age < 0 {
@@ -133,7 +136,7 @@ func (a *App) cmdJob(ctx context.Context, opt Options, client *github.Client, st
 		return a.fail(err)
 	}
 	job := selected[0]
-	res, findings, truncated, err := a.retrieveWithFindings(ctx, opt, client, store, resolved, selected)
+	res, findings, truncated, blocks, filtering, err := a.retrieveWithFindings(ctx, opt, client, store, resolved, selected)
 	if err != nil {
 		return a.fail(err)
 	}
@@ -143,7 +146,7 @@ func (a *App) cmdJob(ctx context.Context, opt Options, client *github.Client, st
 		// error to scripts.
 		return a.fail(fmt.Errorf("retrieval returned no result for job %s", job.Name))
 	}
-	rep := a.buildReport(resolved, selected, res.Jobs, findings, truncated)
+	rep := a.buildReportWithProfile(resolved, selected, res.Jobs, findings, truncated, blocks, filtering)
 	jobReport := rep.Jobs[0]
 
 	if opt.Format == FormatJSON {
@@ -234,6 +237,11 @@ type findingsScan struct {
 	// so a report can qualify a "no errors" conclusion instead of implying a
 	// clean log when content was hidden past the line limit.
 	truncated map[int64]int
+	// blocks and filtering carry the profile render: the retained result blocks
+	// per job and what the profile omitted. Both are empty under --profile full,
+	// which renders metadata only.
+	blocks    map[int64][]inspection.Block
+	filtering map[int64]inspection.ProfileStats
 	wg        sync.WaitGroup
 	sem       chan struct{}
 }
@@ -244,6 +252,8 @@ func newFindingsScan(ctx context.Context, opt Options) *findingsScan {
 		opt:       opt,
 		out:       make(map[int64][]inspection.Finding),
 		truncated: make(map[int64]int),
+		blocks:    make(map[int64][]inspection.Block),
+		filtering: make(map[int64]inspection.ProfileStats),
 		sem:       make(chan struct{}, findingsParallelism(opt)),
 	}
 }
@@ -254,7 +264,12 @@ func (f *findingsScan) add(res retrieval.JobResult) {
 	if !res.State.Retrieved() || res.Path == "" {
 		return
 	}
-	if f.opt.Findings != FindingsAllJobs && !res.Job.Conclusion.Failed() {
+	// Findings follow --findings (failed jobs by default); the profile render
+	// follows the logs themselves, because a warning on a green build is a
+	// result too.
+	wantFindings := f.opt.Findings == FindingsAllJobs || res.Job.Conclusion.Failed()
+	wantBlocks := f.opt.Profile != "" && f.opt.Profile != inspection.ProfileFull
+	if !wantFindings && !wantBlocks {
 		return
 	}
 	f.wg.Add(1)
@@ -266,11 +281,48 @@ func (f *findingsScan) add(res retrieval.JobResult) {
 		if err != nil {
 			return
 		}
-		defer file.Close()
 		var size int64
 		if info, statErr := file.Stat(); statErr == nil {
 			size = info.Size()
 		}
+		if wantBlocks {
+			// The block scan reads the file once from the start; the findings scan
+			// below may use random access, so it re-opens rather than sharing a
+			// file offset between two independent scans.
+			popt := inspection.ProfileOptions{
+				Profile: f.opt.Profile,
+				Keep:    f.opt.KeepRules,
+				Drop:    f.opt.DropRules,
+				MaxLine: inspection.DefaultMaxLineBytes,
+			}
+			blocks, stats, blockErr := inspection.Blocks(f.ctx, file, popt)
+			file.Close()
+			if blockErr == nil && len(blocks) > 0 {
+				f.mu.Lock()
+				f.blocks[res.Job.ID] = blocks
+				f.filtering[res.Job.ID] = stats
+				f.mu.Unlock()
+			}
+			// A log with no retained block still filtered something, and the
+			// accounting must say so.
+			if blockErr == nil && len(blocks) == 0 {
+				f.mu.Lock()
+				f.filtering[res.Job.ID] = stats
+				f.mu.Unlock()
+			}
+			if !wantFindings {
+				return
+			}
+			// Re-open for the findings pass.
+			file, err = os.Open(res.Path)
+			if err != nil {
+				return
+			}
+			if info, statErr := file.Stat(); statErr == nil {
+				size = info.Size()
+			}
+		}
+		defer file.Close()
 		// A large log is scanned in parallel sections using the cached line index;
 		// below the fan-out threshold this is the serial scan. Either way the
 		// findings and the truncation count are the same.
@@ -300,6 +352,13 @@ func (f *findingsScan) wait() (map[int64][]inspection.Finding, map[int64]int) {
 	return f.out, f.truncated
 }
 
+// waitWithBlocks is wait plus the profile render: the retained blocks per job and
+// what the profile omitted.
+func (f *findingsScan) waitWithBlocks() (map[int64][]inspection.Finding, map[int64]int, map[int64][]inspection.Block, map[int64]inspection.ProfileStats) {
+	f.wg.Wait()
+	return f.out, f.truncated, f.blocks, f.filtering
+}
+
 // findingsParallelism returns a usable worker count for the findings scan.
 func findingsParallelism(opt Options) int {
 	n := opt.Concurrency
@@ -316,6 +375,11 @@ func conclusionFailed(conclusion string) bool {
 }
 
 func (a *App) writeReport(rep *report.Report, opt Options) int {
+	w := a.Stdout
+	cap := &capWriter{w: w, remaining: opt.MaxOutputBytes}
+	if opt.MaxOutputBytes > 0 {
+		w = cap
+	}
 	switch opt.Format {
 	case FormatJSON:
 		data, err := rep.JSON()
@@ -323,13 +387,57 @@ func (a *App) writeReport(rep *report.Report, opt Options) int {
 			a.errorf("rnv: cannot render JSON: %v", err)
 			return ExitFailure
 		}
-		a.Stdout.Write(data)
+		w.Write(data)
 	case FormatLLM:
-		rep.WriteLLM(a.Stdout)
+		rep.WriteLLM(w)
 	default:
-		rep.WriteText(a.Stdout, report.Style{Color: a.useColor(opt)})
+		rep.WriteText(w, report.Style{Color: a.useColor(opt)})
 	}
+	a.noteOutputCap(cap, opt)
 	return ExitOK
+}
+
+// capWriter bounds a rendered report so it fits a context window. It reports a
+// full write to the caller (the renderer is not asked to stop) and records the
+// truncation, which the note then states: a silently truncated artifact is worse
+// than a bounded one that says it is bounded.
+type capWriter struct {
+	w         io.Writer
+	remaining int64
+	truncated bool
+}
+
+func (c *capWriter) Write(p []byte) (int, error) {
+	if c.remaining <= 0 {
+		c.truncated = true
+		return len(p), nil
+	}
+	if int64(len(p)) > c.remaining {
+		n, err := c.w.Write(p[:c.remaining])
+		c.remaining -= int64(n)
+		c.truncated = true
+		if err != nil {
+			return n, err
+		}
+		return len(p), nil
+	}
+	n, err := c.w.Write(p)
+	c.remaining -= int64(n)
+	return n, err
+}
+
+// noteOutputCap reports a truncation on stderr. The format matters: a truncated
+// JSON document is not valid JSON, and saying so is the difference between a
+// usable artifact and a confusing parse error downstream.
+func (a *App) noteOutputCap(cap *capWriter, opt Options) {
+	if cap == nil || !cap.truncated || opt.MaxOutputBytes <= 0 {
+		return
+	}
+	if opt.Format == FormatJSON {
+		a.errorf("rnv: output truncated at %d bytes (--max-output-bytes); the document is incomplete and is not valid JSON", opt.MaxOutputBytes)
+		return
+	}
+	a.errorf("rnv: output truncated at %d bytes (--max-output-bytes); raise it or use --format json for the structured document", opt.MaxOutputBytes)
 }
 
 func (a *App) checkIncomplete(res *retrieval.Result) int {

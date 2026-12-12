@@ -61,6 +61,9 @@ type App struct {
 
 	verbose      bool
 	forceRefresh bool
+	// profile is the rendered view selected by --profile. ProfileFull (the
+	// compatibility default) renders no diagnostics section at all.
+	profile inspection.Profile
 	// jobsCachedAt is when the job metadata serving this run was cached. Zero
 	// means it came from the network.
 	jobsCachedAt time.Time
@@ -109,6 +112,7 @@ func (a *App) RunContext(ctx context.Context, args []string) int {
 	}
 	a.verbose = opt.Verbose
 	a.forceRefresh = opt.Refresh
+	a.profile = opt.Profile
 
 	if opt.Command == CommandCache {
 		return a.runCache(opt)
@@ -116,7 +120,12 @@ func (a *App) RunContext(ctx context.Context, args []string) int {
 
 	// The deadline must cover `update` too: a proxy that accepts the connection
 	// and never answers would otherwise hang the command with no exit code.
-	if opt.Timeout > 0 {
+	//
+	// `wait` is the exception: its job is to block until a run finishes, so the
+	// global 120s default would kill a legitimate wait. --timeout given
+	// explicitly still bounds it, and the per-request timeout (set on the client
+	// from the same value) keeps applying either way.
+	if opt.Timeout > 0 && (opt.Command != CommandWait || opt.flagSeen("timeout")) {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, opt.Timeout)
 		defer cancel()
@@ -143,6 +152,13 @@ func (a *App) RunContext(ctx context.Context, args []string) int {
 	}
 
 	client := a.newClient(opt, creds)
+
+	// `wait` resolves the run itself: "no run matches yet" is a wait condition
+	// there, not the error every other command treats it as.
+	if opt.Command == CommandWait {
+		return a.cmdWait(ctx, opt, client, store)
+	}
+
 	dir, err := a.Getwd()
 	if err != nil {
 		a.errorf("rnv: cannot determine working directory: %v", err)
@@ -331,8 +347,9 @@ func (a *App) retrieve(ctx context.Context, opt Options, c *github.Client, store
 
 // retrieveWithFindings retrieves logs and scans each one for findings as soon as
 // it is committed, so the scan overlaps the remaining downloads instead of
-// costing a second full pass over the logs afterwards.
-func (a *App) retrieveWithFindings(ctx context.Context, opt Options, c *github.Client, store *cache.Store, resolved discovery.Resolved, jobs []github.Job) (*retrieval.Result, map[int64][]inspection.Finding, map[int64]int, error) {
+// costing a second full pass over the logs afterwards. The same scan produces
+// the profile's retained blocks when a profile other than full is selected.
+func (a *App) retrieveWithFindings(ctx context.Context, opt Options, c *github.Client, store *cache.Store, resolved discovery.Resolved, jobs []github.Job) (*retrieval.Result, map[int64][]inspection.Finding, map[int64]int, map[int64][]inspection.Block, map[int64]inspection.ProfileStats, error) {
 	stop := a.beginRetrieval(len(jobs))
 	defer stop()
 	scan := newFindingsScan(ctx, opt)
@@ -344,21 +361,32 @@ func (a *App) retrieveWithFindings(ctx context.Context, opt Options, c *github.C
 		OnResult:    scan.add,
 	})
 	// Wait even on failure, or the scheduler goroutines outlive the call.
-	findings, truncated := scan.wait()
+	findings, truncated, blocks, filtering := scan.waitWithBlocks()
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, nil, err
 	}
-	return res, findings, truncated, nil
+	return res, findings, truncated, blocks, filtering, nil
 }
 
 // buildReport assembles a report from retrieval results.
 func (a *App) buildReport(resolved discovery.Resolved, jobs []github.Job, results []retrieval.JobResult, findings map[int64][]inspection.Finding, truncated map[int64]int) *report.Report {
+	return a.buildReportWithProfile(resolved, jobs, results, findings, truncated, nil, nil)
+}
+
+// buildReportWithProfile is buildReport plus the profile render: the retained
+// result blocks and the filtering accounting.
+func (a *App) buildReportWithProfile(resolved discovery.Resolved, jobs []github.Job, results []retrieval.JobResult, findings map[int64][]inspection.Finding, truncated map[int64]int, blocks map[int64][]inspection.Block, filtering map[int64]inspection.ProfileStats) *report.Report {
 	in := report.Input{
 		Resolved:       resolved,
 		Jobs:           jobs,
 		Results:        results,
 		Findings:       findings,
 		TruncatedLines: truncated,
+		Diagnostics:    blocks,
+		Filtering:      filtering,
+	}
+	if a.profile != "" && a.profile != inspection.ProfileFull {
+		in.Profile = string(a.profile)
 	}
 	if a.Now != nil {
 		in.Now = a.Now()

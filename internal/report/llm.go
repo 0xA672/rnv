@@ -79,6 +79,53 @@ func (r *Report) WriteLLM(w io.Writer) {
 		}
 	}
 
+	if r.Profile != "" {
+		printf("\n## Diagnostics (profile: %s)\n\n", oneLine(r.Profile))
+		if len(r.Diagnostics) == 0 {
+			printf("none retained\n")
+		} else {
+			printf("note: whole blocks, verbatim except for control characters; line numbers refer to the job log.\n")
+		}
+		for _, d := range r.Diagnostics {
+			printf("\n### %s line %d (%s)\n\n", oneLine(d.Job), d.StartLine, oneLine(d.Kind))
+			for _, line := range d.Lines {
+				printf("%s\n", stripControl(line))
+			}
+			if d.Repeat > 0 {
+				printf("\nnote: this result repeated %d more time(s); identical consecutive blocks are collapsed.\n", d.Repeat)
+			}
+			if d.Source != "" {
+				printf("\nsource: %s\n", oneLine(d.Source))
+			}
+		}
+	}
+
+	if f := r.Filtering; f != nil && f.Filtered() {
+		printf("\n## Filtering\n\n")
+		printf("profile: %s\n", oneLine(r.Profile))
+		printf("total_lines: %d\n", f.TotalLines)
+		printf("kept_lines: %d\n", f.KeptLines)
+		if f.DroppedProgress > 0 {
+			printf("dropped_progress: %d (trajectory: per-unit build progress)\n", f.DroppedProgress)
+		}
+		if f.DroppedOther > 0 {
+			printf("dropped_other: %d\n", f.DroppedOther)
+		}
+		if f.Collapsed > 0 {
+			printf("collapsed: %d (identical consecutive results)\n", f.Collapsed)
+		}
+		if f.WarningsSuppressed > 0 {
+			printf("warnings_suppressed: %d (past the per-log cap)\n", f.WarningsSuppressed)
+		}
+		if f.BlocksCapped > 0 {
+			printf("blocks_capped: %d (oversized blocks split at the line cap)\n", f.BlocksCapped)
+		}
+		if f.LinesCapped > 0 {
+			printf("lines_capped: %d (result lines past the per-log cap)\n", f.LinesCapped)
+		}
+		printf("\nnote: this view is filtered; the raw bytes are in the job logs (%s).\n", oneLine(`rnv logs --profile full`))
+	}
+
 	printf("\n## Logs\n\n")
 	for _, j := range r.Jobs {
 		if j.LogStatus == string(LogStatusMissing) || j.LogStatus == string(LogStatusFailed) {
@@ -159,6 +206,41 @@ func (r *Report) Markdown() string {
 			if f.Source != "" {
 				fmt.Fprintf(&b, "  - source: `%s`\n", mdEscape(f.Source))
 			}
+		}
+	}
+
+	if r.Profile != "" {
+		fmt.Fprintf(&b, "\n## Diagnostics (profile: %s)\n\n", mdEscape(r.Profile))
+		if len(r.Diagnostics) == 0 {
+			b.WriteString("none retained\n")
+		} else {
+			b.WriteString("Whole blocks, verbatim except for control characters. Line numbers refer to the job log.\n")
+		}
+		for _, d := range r.Diagnostics {
+			fmt.Fprintf(&b, "\n### %s line %d (%s)\n\n", mdEscape(d.Job), d.StartLine, mdEscape(d.Kind))
+			b.WriteString("```\n")
+			for _, line := range d.Lines {
+				b.WriteString(stripControl(line))
+				b.WriteString("\n")
+			}
+			b.WriteString("```\n")
+			if d.Repeat > 0 {
+				fmt.Fprintf(&b, "\n… repeated %d more time(s); identical consecutive blocks are collapsed.\n", d.Repeat)
+			}
+			if d.Source != "" {
+				fmt.Fprintf(&b, "\nsource: `%s`\n", mdEscape(d.Source))
+			}
+		}
+		if f := r.Filtering; f != nil && f.Filtered() {
+			b.WriteString("\n## Filtering\n\n")
+			fmt.Fprintf(&b, "- profile: **%s**\n", mdEscape(r.Profile))
+			fmt.Fprintf(&b, "- total lines: %d, kept: %d\n", f.TotalLines, f.KeptLines)
+			fmt.Fprintf(&b, "- dropped progress: %d, dropped other: %d, collapsed: %d\n", f.DroppedProgress, f.DroppedOther, f.Collapsed)
+			if f.WarningsSuppressed > 0 || f.BlocksCapped > 0 || f.LinesCapped > 0 {
+				fmt.Fprintf(&b, "- warnings suppressed: %d, blocks capped: %d, lines capped: %d\n",
+					f.WarningsSuppressed, f.BlocksCapped, f.LinesCapped)
+			}
+			b.WriteString("- this view is filtered; the `jobs/*.log` files are the raw evidence\n")
 		}
 	}
 

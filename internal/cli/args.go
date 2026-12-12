@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/0xA672/rnv/internal/inspection"
 )
 
 // Version is the tool version reported by --version.
@@ -27,7 +29,19 @@ const (
 	CommandCache  Command = "cache"
 	CommandHelp   Command = "help"
 	CommandUpdate Command = "update"
+	// CommandWait subscribes to a run: it waits for a run to appear, then for it
+	// to finish, then reports. In CLI terms a subscription is polling with good
+	// manners; there is no webhook receiver.
+	CommandWait Command = "wait"
 )
+
+// commandAliases maps accepted command words to the command they mean, so a
+// script written against one spelling keeps working when the canonical name
+// changes.
+var commandAliases = map[string]Command{
+	"follow":    CommandWait,
+	"subscribe": CommandWait,
+}
 
 // Format is the output format for reports and summaries.
 type Format string
@@ -101,6 +115,20 @@ type Options struct {
 	// FindingsFailedOnly (the default) or FindingsAllJobs.
 	Findings FindingsScope
 
+	// Profile selects the rendered view of the logs: results (the outcome
+	// stream), bench (benchmark numbers plus failures), progress (results plus
+	// trajectory) or full (every line, the compatibility default). Keep and
+	// Drop are the user's own special-needs rules; a line matching Keep is never
+	// dropped.
+	Profile   inspection.Profile
+	KeepRules []*regexp.Regexp
+	DropRules []*regexp.Regexp
+	// MaxOutputBytes caps a rendered report so it fits a context window;
+	// truncation is always announced on stderr. Zero means no cap.
+	MaxOutputBytes int64
+	// PollInterval is how often `wait` re-checks the API.
+	PollInterval time.Duration
+
 	// Update flags. Target is the explicit version for `update --target`;
 	// when empty, `update` resolves the latest published version. Latest is
 	// the `--latest` shortcut that is equivalent to a bare `update`.
@@ -136,40 +164,48 @@ var boolFlags = map[string]bool{
 }
 
 var valueFlags = map[string]bool{
-	"repo":          true,
-	"branch":        true,
-	"commit":        true,
-	"workflow":      true,
-	"event":         true,
-	"job":           true,
-	"grep":          true,
-	"context":       true,
-	"limit":         true,
-	"attempt":       true,
-	"format":        true,
-	"out":           true,
-	"target":        true,
-	"output":        true,
-	"timeout":       true,
-	"cache-dir":     true,
-	"token":         true,
-	"base-url":      true,
-	"concurrency":   true,
-	"max-log-bytes": true,
-	"findings":      true,
-	"max-size":      true,
-	"max-age":       true,
+	"repo":             true,
+	"branch":           true,
+	"commit":           true,
+	"workflow":         true,
+	"event":            true,
+	"job":              true,
+	"grep":             true,
+	"context":          true,
+	"limit":            true,
+	"attempt":          true,
+	"format":           true,
+	"out":              true,
+	"target":           true,
+	"output":           true,
+	"timeout":          true,
+	"cache-dir":        true,
+	"token":            true,
+	"base-url":         true,
+	"concurrency":      true,
+	"max-log-bytes":    true,
+	"findings":         true,
+	"max-size":         true,
+	"max-age":          true,
+	"profile":          true,
+	"keep":             true,
+	"drop":             true,
+	"poll-interval":    true,
+	"max-output-bytes": true,
 }
 
 var commands = map[string]bool{
-	"show":   true,
-	"jobs":   true,
-	"job":    true,
-	"logs":   true,
-	"export": true,
-	"cache":  true,
-	"help":   true,
-	"update": true,
+	"show":      true,
+	"jobs":      true,
+	"job":       true,
+	"logs":      true,
+	"export":    true,
+	"cache":     true,
+	"help":      true,
+	"update":    true,
+	"wait":      true,
+	"follow":    true,
+	"subscribe": true,
 }
 
 // ParseArgs parses command-line arguments. Flags and positionals may be
@@ -180,6 +216,9 @@ func ParseArgs(args []string) (Options, error) {
 		Concurrency: 4,
 		MaxLogBytes: 256 << 20,
 		Findings:    FindingsFailedOnly,
+		// GitHub-friendly: one status request every 15 seconds is well inside
+		// the authenticated rate limit even for a long run.
+		PollInterval: 15 * time.Second,
 	}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -296,7 +335,7 @@ var commandOnlyFlags = []struct {
 	name    string
 	applies []Command
 }{
-	{"job", []Command{CommandLogs, CommandExport, CommandJob}},
+	{"job", []Command{CommandLogs, CommandExport, CommandJob, CommandWait}},
 	{"grep", []Command{CommandLogs}},
 	{"context", []Command{CommandLogs}},
 	{"latest", []Command{CommandUpdate}},
@@ -305,10 +344,18 @@ var commandOnlyFlags = []struct {
 	{"out", []Command{CommandExport}},
 	{"force", []Command{CommandExport}},
 	{"no-logs", []Command{CommandShow}},
-	{"findings", []Command{CommandShow, CommandJob, CommandExport}},
+	{"findings", []Command{CommandShow, CommandJob, CommandExport, CommandWait}},
 	{"max-size", []Command{CommandCache}},
 	{"max-age", []Command{CommandCache}},
 	{"target", []Command{CommandUpdate}},
+	// The profile selects a rendered view of the logs, so it only applies where
+	// logs are rendered. `jobs` and `cache` answer questions about metadata and
+	// would silently ignore it.
+	{"profile", []Command{CommandShow, CommandJob, CommandLogs, CommandExport, CommandWait}},
+	{"keep", []Command{CommandShow, CommandJob, CommandLogs, CommandExport, CommandWait}},
+	{"drop", []Command{CommandShow, CommandJob, CommandLogs, CommandExport, CommandWait}},
+	{"max-output-bytes", []Command{CommandShow, CommandJob, CommandExport, CommandWait}},
+	{"poll-interval", []Command{CommandWait}},
 }
 
 // validateFlags rejects command-specific flags given to a command that cannot
@@ -333,6 +380,11 @@ func (o *Options) validateFlags() error {
 	}
 	return nil
 }
+
+// flagSeen reports whether a flag was given explicitly, which is how a command
+// distinguishes "not specified" from "specified with the default value" (the
+// `wait` deadline depends on exactly that).
+func (o Options) flagSeen(name string) bool { return o.seen[name] }
 
 func setBool(opt *Options, name string, v bool) error {
 	switch name {
@@ -454,6 +506,39 @@ func setValue(opt *Options, name, val string) error {
 			return fmt.Errorf("--max-log-bytes expects a positive integer, got %q", val)
 		}
 		opt.MaxLogBytes = n
+	case "profile":
+		p, err := inspection.ParseProfile(val)
+		if err != nil {
+			return err
+		}
+		opt.Profile = p
+	case "keep":
+		re, err := compileRule("keep", val)
+		if err != nil {
+			return err
+		}
+		opt.KeepRules = append(opt.KeepRules, re)
+	case "drop":
+		re, err := compileRule("drop", val)
+		if err != nil {
+			return err
+		}
+		opt.DropRules = append(opt.DropRules, re)
+	case "poll-interval":
+		d, err := parseDuration(val)
+		if err != nil {
+			return err
+		}
+		if d < time.Millisecond {
+			return fmt.Errorf("--poll-interval expects at least 1ms, got %q", val)
+		}
+		opt.PollInterval = d
+	case "max-output-bytes":
+		n, err := parseByteSize(val)
+		if err != nil {
+			return fmt.Errorf("--max-output-bytes: %w", err)
+		}
+		opt.MaxOutputBytes = n
 	default:
 		return fmt.Errorf("unknown flag --%s", name)
 	}
@@ -562,9 +647,22 @@ func parseByteSize(v string) (int64, error) {
 	return int64(bytes), nil
 }
 
+// compileRule validates one --keep/--drop pattern. The value is a RE2 pattern,
+// the same dialect as --grep, so a user has one syntax to learn.
+func compileRule(flag, val string) (*regexp.Regexp, error) {
+	re, err := regexp.Compile(val)
+	if err != nil {
+		return nil, fmt.Errorf("invalid --%s pattern: %w", flag, err)
+	}
+	return re, nil
+}
+
 func (o *Options) normalize() error {
 	if o.Command == "" {
 		o.Command = CommandShow
+	}
+	if alias, ok := commandAliases[string(o.Command)]; ok {
+		o.Command = alias
 	}
 	if !commands[string(o.Command)] {
 		return fmt.Errorf("unknown command %q", o.Command)
@@ -578,9 +676,25 @@ func (o *Options) normalize() error {
 		return fmt.Errorf("--format must be text, json or llm, got %q", o.Format)
 	}
 
+	// The compatibility default is `full` everywhere, so nothing that existed
+	// before profiles existed changes shape. `wait` defaults to `results`: its
+	// whole point is handing an agent the outcome, not the trajectory.
+	if o.Profile == "" {
+		if o.Command == CommandWait {
+			o.Profile = inspection.ProfileResults
+		} else {
+			o.Profile = inspection.ProfileFull
+		}
+	}
+	// Asking for a --keep/--drop rule is asking for a filter, so it selects the
+	// results profile rather than being silently inert under `full`.
+	if !o.seen["profile"] && (len(o.KeepRules) > 0 || len(o.DropRules) > 0) {
+		o.Profile = inspection.ProfileResults
+	}
+
 	pos := o.Positional
 	switch o.Command {
-	case CommandShow:
+	case CommandShow, CommandWait:
 		if len(pos) > 0 {
 			if o.RunID != 0 {
 				return fmt.Errorf("run ID given twice")
@@ -690,6 +804,12 @@ func (o *Options) normalize() error {
 	if o.Command == CommandLogs && o.Format != FormatText {
 		return fmt.Errorf("logs supports text output only")
 	}
+	// --grep already filters lines, so combining it with a profile would make the
+	// result depend on which filter ran first. Rejected here, after the pattern is
+	// compiled, so the check sees the real --grep value.
+	if o.seen["profile"] && o.GrepRe != nil {
+		return fmt.Errorf("--profile and --grep are mutually exclusive: --grep already filters lines")
+	}
 	if o.Plain {
 		o.NoColor = true
 	}
@@ -710,6 +830,8 @@ Usage:
   rnv job <name|id>           Inspect one job
   rnv logs [flags]            Print retrieved job logs
   rnv export [flags]          Write a complete report directory
+  rnv wait [run-id]           Wait for a run to appear and finish, then report
+                              (aliases: follow, subscribe)
   rnv cache [info|clear|prune]  Inspect, clear or prune the local cache
   rnv update [version]        Update rnv itself (latest published by default)
   rnv help                    Print this help text
@@ -723,7 +845,10 @@ Examples:
   rnv logs --failed --limit 200         Read failing logs, capped at 200 lines
   rnv logs --grep "error|timeout"       Search every log for either word
   rnv logs --grep "panic" --context 3   Search with three lines of context
+  rnv logs --profile results            Print results only (no build progress)
   rnv export -o /tmp/ci --format llm    Save a report and print it as LLM evidence
+  rnv wait --check --format llm          Block until CI finishes, emit evidence,
+                                        exit 1 if the run failed
   rnv cache prune --max-age 168h        Drop runs untouched for a week
   rnv update                              Update to the latest published version
   rnv update v0.1.0                       Update to a specific version
@@ -739,11 +864,37 @@ Selection:
   --attempt <n>          Select a workflow attempt (default: latest)
   --refresh              Ignore cached metadata and logs
 
+Profiles:
+  --profile results|bench|progress|full
+                         Which rendered view of the logs to produce. results
+                         keeps diagnostics (errors and warnings, as whole
+                         blocks), verdicts, test outcomes and benchmark numbers;
+                         progress adds build progress such as "Compiling ...";
+                         bench keeps benchmark numbers plus failures; full keeps
+                         every line (the default, and the raw-log view).
+  --keep <pattern>       Additional lines to retain (RE2); a kept line is never
+                         dropped. May be repeated.
+  --drop <pattern>       Lines to omit (RE2), except results a keep rule matched.
+                         May be repeated. Giving a rule selects --profile results.
+  --max-output-bytes <n> Cap a rendered report so it fits a context window;
+                         truncation is announced on stderr. Accepts units (256KiB).
+
 Inspection:
   --job <name|id>        Restrict to one job
   --grep <pattern>       Search log contents line by line (RE2 syntax)
   --context <n>          Lines of context around --grep matches (0-1000)
   --limit <n>            Cap printed lines, 0 meaning no cap (truncation is reported)
+
+Wait:
+  rnv wait [run-id]      Resolve the run like every other command, wait until one
+                         matching run appears, then until it finishes, then print
+                         the report. An already-finished run reports immediately,
+                         so scripts can call it unconditionally.
+  --poll-interval <dur>  How often to re-check the API (default 15s)
+  --timeout <duration>   Overall deadline for the wait; without it the wait has
+                         no deadline (each request is still bounded by --timeout's
+                         default). Ctrl-C exits 130, a deadline exits 5.
+  --check                Exit non-zero when the CI conclusion is unsuccessful
 
 Output:
   --format text|json|llm Output format for show, jobs and export summaries:

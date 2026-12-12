@@ -56,3 +56,25 @@ package inspection
 // Chunked) and across jobs, so the remaining win is narrower and the seam
 // stitching is the subtle part; it is left as a follow-up rather than shipped
 // half-proven.
+//
+// 6. Parallelizing the profile scan (Block / StreamProfile) across chunks. Productive
+//     only if the classification ran from an already-indexed split, because the split
+//     needs line-aligned boundaries plus the same seam discipline the findings scan
+//     uses. The reason not to: section blocks (a failing test's captured output, a
+//     panic trace) have no seam-independent close decision — whether a line opens,
+//     continues or ends a block depends on the block open at that moment — so a seam
+//     would have to re-derive the block state from an overhang, which is exactly the
+//     state the serial scanner exists to keep. Profiles also run per job and are
+//     under the same worker pool as the findings scan, so parallelism across logs
+//     already covers the common multi-job case. If it is ever pursued, the parity
+//     test (TestStreamProfileMatchesBlocks) plus a chunked-vs-serial differential on
+//     generated logs are the oracle, mirroring TestChunkedGrepOutputMatchesSerial.
+//
+// Profiles are block-scoped, not line-scoped. A line-wise filter would keep
+// "error[E0425]: ..." and lose its "-->", snippet and "help:" lines, which is
+// exactly the decision-relevant residue the profile exists to preserve. Retention
+// is therefore: a keep line opens a block, everything inside it is retained until
+// the block's own end condition (blank line or next top-level result), and drop
+// rules never fire inside an open block. The block line cap bounds a section that
+// would otherwise absorb a whole log; the cap splits rather than truncates, so the
+// result that follows the cap is not lost.

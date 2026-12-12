@@ -224,6 +224,13 @@ func newTestEnv(t *testing.T) *testEnv {
 // run executes rnv with the base flags and returns exit code, stdout, stderr.
 func (e *testEnv) run(args ...string) (int, string, string) {
 	e.t.Helper()
+	return e.runCtx(context.Background(), args...)
+}
+
+// runCtx is run with a caller-supplied context, which is how the interrupt and
+// deadline behaviours are exercised.
+func (e *testEnv) runCtx(ctx context.Context, args ...string) (int, string, string) {
+	e.t.Helper()
 	full := append([]string{"--base-url", e.srv.URL, "--cache-dir", e.cacheDir, "--no-color"}, args...)
 	var out, errOut bytes.Buffer
 	app := New(&out, &errOut)
@@ -234,7 +241,7 @@ func (e *testEnv) run(args ...string) (int, string, string) {
 	app.TokenRunner = func(context.Context, string, ...string) (string, error) {
 		return "", errors.New("gh unavailable")
 	}
-	code := app.RunContext(context.Background(), full)
+	code := app.RunContext(ctx, full)
 	return code, out.String(), errOut.String()
 }
 
