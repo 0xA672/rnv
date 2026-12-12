@@ -54,10 +54,11 @@ shell rc or CI environment.
 
 > **Windows:** the binary is named `rnv.exe`.
 >
-> Prebuilt binaries are attached to each GitHub release: `rnv` (Linux amd64),
-> `rnv-darwin-arm64` (macOS arm64), `rnv-windows-amd64.exe` (Windows amd64).
-> Download, `chmod +x` where applicable, then run as `rnv`. Or use the module
-> proxy: `go install github.com/0xA672/rnv/cmd/rnv@v0.2.0`.
+> Prebuilt binaries are attached to each GitHub release as platform-specific
+> zips (`rnv-linux-amd64.zip`, `rnv-darwin-arm64.zip`, `rnv-windows-amd64.zip`),
+> each containing a binary named `rnv` (or `rnv.exe`). Download, extract,
+> `chmod +x` where applicable, then run as `rnv`. Or use the module proxy:
+> `go install github.com/0xA672/rnv/cmd/rnv@v0.2.0`.
 
 Other options:
 
