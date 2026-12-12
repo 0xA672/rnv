@@ -10,7 +10,7 @@ import (
 )
 
 // Version is the tool version reported by --version.
-const Version = "0.1.0"
+const Version = "0.1.1"
 
 // Command identifies a CLI subcommand. Making this a named type means the
 // valid set is discoverable from the type rather than from reading the
