@@ -58,7 +58,7 @@ shell rc or CI environment.
 > zips (`rnv-linux-amd64.zip`, `rnv-darwin-arm64.zip`, `rnv-windows-amd64.zip`),
 > each containing a binary named `rnv` (or `rnv.exe`). Download, extract,
 > `chmod +x` where applicable, then run as `rnv`. Or use the module proxy:
-> `go install github.com/0xA672/rnv/cmd/rnv@v0.2.0`.
+> `go install github.com/0xA672/rnv/cmd/rnv@v0.3.0`.
 
 Other options:
 
@@ -80,7 +80,7 @@ are needed.
 
 ```bash
 rnv update            # install the latest published version
-rnv update v0.2.0     # install a specific version
+rnv update v0.3.0     # install a specific version
 rnv update --check    # report whether an update is available (no install)
 ```
 
@@ -95,7 +95,7 @@ rnv update --check    # report whether an update is available (no install)
   the manual downgrade command). Self-upgrade never downgrades by accident.
 - `--check` never touches the binary: it exits `0` and prints whether an update
   is available, which makes it the agent-friendly form.
-- `--target` accepts a `v` prefix or none (`v0.2.0` and `0.2.0` both work).
+- `--target` accepts a `v` prefix or none (`v0.3.0` and `0.3.0` both work).
 - `--timeout` bounds the whole command, including `go install`; a proxy that
   accepts the connection and never answers cannot hang it, and each proxy
   request is separately capped (30 s) so one unresponsive probe cannot consume

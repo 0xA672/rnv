@@ -51,14 +51,15 @@ func newUpdateApp(t *testing.T, proxy *httptest.Server, workDir string) (*App, *
 // asserts the proxy version is resolved and reported as available. The check
 // path never runs `go install`, so it is safe end to end.
 func TestUpdateCheckReportsLatest(t *testing.T) {
-	srv := startProxyLatest(t, "0.2.0")
+	// The embedded Version is 0.3.0, so the proxy must return something newer.
+	srv := startProxyLatest(t, "0.4.0")
 	app, out := newUpdateApp(t, srv, t.TempDir())
 	code := app.RunContext(context.Background(), []string{"update", "--check", "--no-color"})
 	if code != ExitOK {
 		t.Fatalf("update --check exit = %d, want %d", code, ExitOK)
 	}
-	if !strings.Contains(out.String(), "0.2.0") {
-		t.Fatalf("output missing target 0.2.0:\n%s", out.String())
+	if !strings.Contains(out.String(), "0.4.0") {
+		t.Fatalf("output missing target 0.4.0:\n%s", out.String())
 	}
 }
 
@@ -79,13 +80,13 @@ func TestUpdateCheckUpToDate(t *testing.T) {
 // not know about is rejected at the proxy step with a clean failure, not a
 // confusing `go install` error.
 func TestUpdateUnknownTargetFails(t *testing.T) {
-	// The proxy knows 0.2.0 only; 9.9.9 gets a 404 on its .info fetch.
+	// The proxy knows 0.4.0 only; 9.9.9 gets a 404 on its .info fetch.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/@v/9.9.9.info"):
 			http.Error(w, "not found", http.StatusNotFound)
 		case strings.HasSuffix(r.URL.Path, "/@latest"):
-			w.Write([]byte(`{"Version":"v0.2.0"}`))
+			w.Write([]byte(`{"Version":"v0.4.0"}`))
 		default:
 			http.NotFound(w, r)
 		}

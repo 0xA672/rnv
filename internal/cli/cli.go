@@ -730,7 +730,7 @@ func installTarget(state update.State) string {
 	return update.InstallPath + "@" + state.Target
 }
 
-// versionSuffix renders " --target v0.2.0" when a specific target is given, so
+// versionSuffix renders " --target v0.3.0" when a specific target is given, so
 // the printed install command is copy-paste ready.
 func versionSuffix(target string) string {
 	if target == "" {

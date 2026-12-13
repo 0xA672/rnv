@@ -12,7 +12,7 @@ import (
 )
 
 // Version is the tool version reported by --version.
-const Version = "0.2.0"
+const Version = "0.3.0"
 
 // Command identifies a CLI subcommand. Making this a named type means the
 // valid set is discoverable from the type rather than from reading the
@@ -546,7 +546,7 @@ func setValue(opt *Options, name, val string) error {
 }
 
 // isValidVersionArg reports whether s looks like a Go module version: an
-// optional "v" prefix followed by digits and dots (e.g. "v0.1.0", "0.2.0",
+// optional "v" prefix followed by digits and dots (e.g. "v0.1.0", "0.3.0",
 // "v1.2.3-rc.1"). It is deliberately permissive: the proxy is the authority
 // on what a valid version is, and a wrong version fails cleanly there.
 func isValidVersionArg(s string) bool {
