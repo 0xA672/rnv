@@ -12,7 +12,7 @@ import (
 )
 
 // Version is the tool version reported by --version.
-const Version = "0.3.0"
+const Version = "0.3.1"
 
 // Command identifies a CLI subcommand. Making this a named type means the
 // valid set is discoverable from the type rather than from reading the
@@ -33,6 +33,10 @@ const (
 	// to finish, then reports. In CLI terms a subscription is polling with good
 	// manners; there is no webhook receiver.
 	CommandWait Command = "wait"
+	// CommandDoctor diagnoses the environment rnv depends on.
+	CommandDoctor Command = "doctor"
+	// CommandCompletion prints a shell completion script.
+	CommandCompletion Command = "completion"
 )
 
 // commandAliases maps accepted command words to the command they mean, so a
@@ -94,11 +98,15 @@ type Options struct {
 	Out    string
 	Force  bool
 
-	Refresh  bool
-	Check    bool
-	NoColor  bool
-	Plain    bool
-	Verbose  bool
+	Refresh bool
+	Check   bool
+	NoColor bool
+	Plain   bool
+	Verbose bool
+	// Quiet suppresses non-error stderr notes (wait heartbeats, cache-age
+	// notices). Errors and hints still print: quiet is about chatter, not about
+	// failing silently.
+	Quiet    bool
 	Help     bool
 	ShowVer  bool
 	Timeout  time.Duration
@@ -128,6 +136,8 @@ type Options struct {
 	MaxOutputBytes int64
 	// PollInterval is how often `wait` re-checks the API.
 	PollInterval time.Duration
+	// Shell is the target shell for `completion` (bash, zsh, fish, powershell).
+	Shell string
 
 	// Update flags. Target is the explicit version for `update --target`;
 	// when empty, `update` resolves the latest published version. Latest is
@@ -158,6 +168,7 @@ var boolFlags = map[string]bool{
 	"no-logs":  true,
 	"check":    true,
 	"verbose":  true,
+	"quiet":    true,
 	"help":     true,
 	"version":  true,
 	"latest":   true,
@@ -195,17 +206,19 @@ var valueFlags = map[string]bool{
 }
 
 var commands = map[string]bool{
-	"show":      true,
-	"jobs":      true,
-	"job":       true,
-	"logs":      true,
-	"export":    true,
-	"cache":     true,
-	"help":      true,
-	"update":    true,
-	"wait":      true,
-	"follow":    true,
-	"subscribe": true,
+	"show":       true,
+	"jobs":       true,
+	"job":        true,
+	"logs":       true,
+	"export":     true,
+	"cache":      true,
+	"help":       true,
+	"update":     true,
+	"wait":       true,
+	"follow":     true,
+	"subscribe":  true,
+	"doctor":     true,
+	"completion": true,
 }
 
 // ParseArgs parses command-line arguments. Flags and positionals may be
@@ -356,6 +369,7 @@ var commandOnlyFlags = []struct {
 	{"drop", []Command{CommandShow, CommandJob, CommandLogs, CommandExport, CommandWait}},
 	{"max-output-bytes", []Command{CommandShow, CommandJob, CommandExport, CommandWait}},
 	{"poll-interval", []Command{CommandWait}},
+	{"quiet", []Command{CommandWait, CommandShow, CommandExport}},
 }
 
 // validateFlags rejects command-specific flags given to a command that cannot
@@ -406,6 +420,8 @@ func setBool(opt *Options, name string, v bool) error {
 		opt.Check = v
 	case "verbose":
 		opt.Verbose = v
+	case "quiet":
+		opt.Quiet = v
 	case "help":
 		opt.Help = v
 	case "version":
@@ -733,6 +749,20 @@ func (o *Options) normalize() error {
 	case CommandHelp:
 		// `rnv help` (optionally `rnv help <cmd>`) prints usage; a trailing
 		// command word is accepted but not validated, mirroring `git help`.
+	case CommandDoctor:
+		if len(pos) > 0 {
+			return fmt.Errorf("unexpected argument %q", pos[0])
+		}
+		if o.Format == FormatLLM {
+			return fmt.Errorf("--format llm is not supported for doctor; use text or json")
+		}
+	case CommandCompletion:
+		if len(pos) > 1 {
+			return fmt.Errorf("completion takes at most one shell (bash, zsh, fish or powershell)")
+		}
+		if len(pos) == 1 {
+			o.Shell = strings.ToLower(pos[0])
+		}
 	case CommandUpdate:
 		// `rnv update [version]` — an explicit positional version is equivalent
 		// to `--target <version>`. At most one positional is accepted.
@@ -832,6 +862,9 @@ Usage:
   rnv export [flags]          Write a complete report directory
   rnv wait [run-id]           Wait for a run to appear and finish, then report
                               (aliases: follow, subscribe)
+  rnv doctor                  Diagnose git, token, API and cache (text or json)
+  rnv completion [shell]      Print a shell completion script (bash, zsh, fish,
+                              powershell)
   rnv cache [info|clear|prune]  Inspect, clear or prune the local cache
   rnv update [version]        Update rnv itself (latest published by default)
   rnv help                    Print this help text
@@ -846,9 +879,12 @@ Examples:
   rnv logs --grep "error|timeout"       Search every log for either word
   rnv logs --grep "panic" --context 3   Search with three lines of context
   rnv logs --profile results            Print results only (no build progress)
+  rnv job test-windows --profile results  Result blocks instead of the log tail
   rnv export -o /tmp/ci --format llm    Save a report and print it as LLM evidence
   rnv wait --check --format llm          Block until CI finishes, emit evidence,
                                         exit 1 if the run failed
+  rnv doctor                            Check git, token, API and cache
+  rnv completion bash                   Print bash completion (eval it)
   rnv cache prune --max-age 168h        Drop runs untouched for a week
   rnv update                              Update to the latest published version
   rnv update v0.1.0                       Update to a specific version
@@ -905,7 +941,22 @@ Output:
   --stdout               Request stdout explicitly; logs already writes there
   --no-logs              Fetch metadata only (show)
   --check                Exit non-zero when the CI conclusion is unsuccessful
-  --verbose              Log retrieval and cache decisions to stderr
+  --verbose              Log retrieval, cache decisions and state-machine
+                         transitions to stderr
+  --quiet                Suppress non-error stderr notes (wait heartbeats,
+                         cache-age and in-progress hints); errors still print
+
+Doctor:
+  rnv doctor             Probe version, git, repository, token, API and cache.
+                         Each check prints OK/WARN/FAIL, a detail and a hint;
+                         text and json are supported. Exits non-zero when a
+                         hard requirement fails.
+
+Completion:
+  rnv completion [shell] Print a completion script derived from the live command
+                         and flag tables; the shell defaults to $SHELL (or
+                         powershell on Windows). Supported: bash, zsh, fish,
+                         powershell.
 
 Export:
   -o, --out <path>       Target directory (default: ci-report) or .log file

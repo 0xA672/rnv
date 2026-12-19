@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http/httptest"
@@ -216,5 +217,184 @@ func TestWaitPollIntervalValidation(t *testing.T) {
 	}
 	if _, err := ParseArgs([]string{"wait", "--poll-interval", "15s"}); err != nil {
 		t.Errorf("--poll-interval 15s rejected: %v", err)
+	}
+}
+
+// TestWaitMachineLifecycle walks the declared wait table: every state is reachable
+// from the initial one, the documented walk arrives at done, and an impossible
+// move (reporting before the run is terminal) is an error rather than an ordering
+// bug in the loop.
+func TestWaitMachineLifecycle(t *testing.T) {
+	var trace []string
+	m, err := newWaitMachine(func(from, ev, to string) {
+		trace = append(trace, from+"--"+ev+"-->"+to)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Validate(); err != nil {
+		t.Fatalf("wait table has unreachable states: %v", err)
+	}
+	// The no-run-yet path: resolving → awaiting-run (self) → awaiting-completion
+	// (self) → reporting → done.
+	steps := []string{waitEventNoRun, waitEventNoRun, waitEventRunRunning, waitEventStillRunning, waitEventCompleted, waitEventReported}
+	for _, ev := range steps {
+		if _, err := m.Fire(ev); err != nil {
+			t.Fatalf("fire %q from %s: %v", ev, m.State(), err)
+		}
+	}
+	if m.State() != waitDone {
+		t.Fatalf("state = %s, want %s", m.State(), waitDone)
+	}
+	if !m.Terminal(waitDone) {
+		t.Error("done should have no outgoing edge")
+	}
+	if len(trace) != len(steps) {
+		t.Errorf("trace has %d entries, want %d", len(trace), len(steps))
+	}
+	// Reporting before the run is terminal is not a legal move: a subscription may
+	// only report a finished run.
+	fresh, err := newWaitMachine(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh.Fire(waitEventNoRun)
+	if _, err := fresh.Fire(waitEventCompleted); err == nil {
+		t.Error("completed accepted while still awaiting-run")
+	}
+	if _, err := fresh.Fire(waitEventReported); err == nil {
+		t.Error("reported accepted while still awaiting-run")
+	}
+}
+
+// TestWaitHeartbeatVisibleWhenInteractive: the heartbeat is the interactive signal
+// that answers "is it stuck?", and --quiet silences it.
+func TestWaitHeartbeatVisibleWhenInteractive(t *testing.T) {
+	gh := waitServer(waitRun(210, 210, "in_progress", ""))
+	e := newEnvWithServer(t, gh)
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		gh.mu.Lock()
+		gh.runs[0].Status = "completed"
+		gh.runs[0].Conclusion = "success"
+		gh.mu.Unlock()
+	}()
+	code, _, errOut := e.runInteractive("wait", "--poll-interval", "2ms", "--timeout", "30s")
+	if code != ExitOK {
+		t.Fatalf("exit = %d, stderr = %s", code, errOut)
+	}
+	if !strings.Contains(errOut, "elapsed") {
+		t.Errorf("no heartbeat in interactive stderr:\n%s", errOut)
+	}
+	if !strings.Contains(errOut, "waiting") {
+		t.Errorf("no waiting note in interactive stderr:\n%s", errOut)
+	}
+
+	// --quiet silences the chatter but not the report on stdout.
+	gh2 := waitServer(waitRun(211, 211, "in_progress", ""))
+	e2 := newEnvWithServer(t, gh2)
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		gh2.mu.Lock()
+		gh2.runs[0].Status = "completed"
+		gh2.runs[0].Conclusion = "success"
+		gh2.mu.Unlock()
+	}()
+	code, out, errOut := e2.runInteractive("wait", "--quiet", "--poll-interval", "2ms", "--timeout", "30s", "--format", "json")
+	if code != ExitOK {
+		t.Fatalf("exit = %d, stderr = %s", code, errOut)
+	}
+	if strings.Contains(errOut, "elapsed") || strings.Contains(errOut, "waiting") {
+		t.Errorf("--quiet did not silence wait chatter:\n%s", errOut)
+	}
+	if !strings.Contains(out, `"run_id": 211`) {
+		t.Errorf("--quiet suppressed stdout too:\n%s", out)
+	}
+}
+
+// TestWaitVerboseTracesTransitions: the hidden state machine is observable under
+// --verbose, which is what "explicit" buys the user.
+func TestWaitVerboseTracesTransitions(t *testing.T) {
+	gh := waitServer(waitRun(212, 212, "completed", "success"))
+	e := newEnvWithServer(t, gh)
+	code, _, errOut := e.run("wait", "--verbose", "--format", "json")
+	if code != ExitOK {
+		t.Fatalf("exit = %d, stderr = %s", code, errOut)
+	}
+	for _, want := range []string{
+		"wait: resolving --run-complete--> reporting",
+		"wait: reporting --reported--> done",
+		"wait: finished in state done",
+	} {
+		if !strings.Contains(errOut, want) {
+			t.Errorf("missing trace %q in stderr:\n%s", want, errOut)
+		}
+	}
+}
+
+// TestNoRunHintMentionsWait: after a push, "no run yet" is the common failure, and
+// the hint names the command that blocks until one appears.
+func TestNoRunHintMentionsWait(t *testing.T) {
+	gh := waitServer() // no runs at all
+	e := newEnvWithServer(t, gh)
+	code, _, errOut := e.run()
+	if code != ExitUnavailable {
+		t.Fatalf("exit = %d, want %d\nstderr: %s", code, ExitUnavailable, errOut)
+	}
+	if !strings.Contains(errOut, "rnv wait") {
+		t.Errorf("no-run hint does not mention rnv wait:\n%s", errOut)
+	}
+}
+
+// TestShowInProgressHint: an unfinished run is reported with the next step, and
+// --quiet silences the hint.
+func TestShowInProgressHint(t *testing.T) {
+	gh := waitServer(waitRun(213, 213, "in_progress", ""))
+	e := newEnvWithServer(t, gh)
+	code, out, errOut := e.run("--format", "text")
+	if code != ExitOK {
+		t.Fatalf("exit = %d, stderr = %s", code, errOut)
+	}
+	if !strings.Contains(errOut, "still in_progress") || !strings.Contains(errOut, "rnv wait") {
+		t.Errorf("no in-progress hint:\n%s", errOut)
+	}
+	if strings.Contains(out, "still in_progress") {
+		t.Errorf("hint leaked onto stdout:\n%s", out)
+	}
+
+	gh2 := waitServer(waitRun(214, 214, "in_progress", ""))
+	e2 := newEnvWithServer(t, gh2)
+	code, _, quietErr := e2.run("--quiet", "--format", "text")
+	if code != ExitOK {
+		t.Fatalf("exit = %d, stderr = %s", code, quietErr)
+	}
+	if strings.Contains(quietErr, "still in_progress") {
+		t.Errorf("--quiet did not silence the in-progress hint:\n%s", quietErr)
+	}
+}
+
+// TestFailHintsAreSmarter checks the failure vocabulary directly: a rate limit
+// names the reset and doctor, a network failure points at doctor, an auth failure
+// points at the credential sources.
+func TestFailHintsAreSmarter(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want []string
+	}{
+		{"rate-limit-with-delay", &github.Error{Kind: github.KindRateLimit, RetryAfter: 5 * time.Second}, []string{"resets in 5s", "rnv doctor"}},
+		{"rate-limit", &github.Error{Kind: github.KindRateLimit}, []string{"GH_TOKEN", "rnv doctor"}},
+		{"network", &github.Error{Kind: github.KindNetwork}, []string{"rnv doctor"}},
+		{"auth", &github.Error{Kind: github.KindAuth}, []string{"GH_TOKEN", "credential source"}},
+	}
+	for _, tc := range cases {
+		var out, errOut bytes.Buffer
+		app := New(&out, &errOut)
+		app.fail(tc.err)
+		for _, want := range tc.want {
+			if !strings.Contains(errOut.String(), want) {
+				t.Errorf("%s: hint output %q missing %q", tc.name, errOut.String(), want)
+			}
+		}
 	}
 }

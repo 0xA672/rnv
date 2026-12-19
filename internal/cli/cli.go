@@ -60,6 +60,7 @@ type App struct {
 	Now func() time.Time
 
 	verbose      bool
+	quiet        bool
 	forceRefresh bool
 	// profile is the rendered view selected by --profile. ProfileFull (the
 	// compatibility default) renders no diagnostics section at all.
@@ -111,6 +112,7 @@ func (a *App) RunContext(ctx context.Context, args []string) int {
 		return ExitOK
 	}
 	a.verbose = opt.Verbose
+	a.quiet = opt.Quiet
 	a.forceRefresh = opt.Refresh
 	a.profile = opt.Profile
 
@@ -133,6 +135,18 @@ func (a *App) RunContext(ctx context.Context, args []string) int {
 
 	if opt.Command == CommandUpdate {
 		return a.runUpdate(ctx, opt)
+	}
+
+	// doctor diagnoses the environment, so it must run before anything that would
+	// fail on a broken environment (cache dir, credentials, API). It reports those
+	// as checks with hints instead of as the command's own error.
+	if opt.Command == CommandDoctor {
+		return a.cmdDoctor(ctx, opt)
+	}
+
+	// completion only prints a script; it needs no repository, store or network.
+	if opt.Command == CommandCompletion {
+		return a.runCompletion(opt)
 	}
 
 	store, err := a.openStore(opt)
@@ -401,7 +415,7 @@ func (a *App) fail(err error) int {
 	// hint it happens to satisfy at once.
 	switch {
 	case errors.Is(err, discovery.ErrNoMatchingRun):
-		a.errorf("hint: the commit may not be pushed or CI did not run for it; try --branch, --workflow, --event, or pass a run ID")
+		a.errorf("hint: the commit may not be pushed or CI did not run for it yet; `rnv wait` blocks until a run appears, or try --branch, --workflow, --event, or pass a run ID")
 	case errors.Is(err, discovery.ErrNoMatchingJob):
 		a.errorf("hint: list job names with `rnv jobs`")
 	case errors.Is(err, discovery.ErrNoGitHubRemote):
@@ -415,7 +429,18 @@ func (a *App) fail(err error) int {
 	case errors.Is(err, context.Canceled):
 		a.errorf("hint: operation cancelled")
 	case errors.Is(err, context.DeadlineExceeded):
-		a.errorf("hint: raise --timeout for slow downloads")
+		a.errorf("hint: raise --timeout for slow downloads, or run `rnv doctor` to check connectivity")
+	case github.IsKind(err, github.KindRateLimit):
+		var ge *github.Error
+		if errors.As(err, &ge) && ge.RetryAfter > 0 {
+			a.errorf("hint: the limit resets in %s; a token raises the budget and `rnv doctor` shows the remaining requests", ge.RetryAfter.Round(time.Second))
+		} else {
+			a.errorf("hint: set GH_TOKEN for a higher rate limit, and run `rnv doctor` to see the remaining budget")
+		}
+	case github.IsKind(err, github.KindNetwork):
+		a.errorf("hint: run `rnv doctor` to check connectivity to the API host")
+	case github.IsKind(err, github.KindAuth):
+		a.errorf("hint: check GH_TOKEN or GITHUB_TOKEN, or run `rnv doctor` to see which credential source was used")
 	}
 	// A near-miss job name is only useful after the listing above, so it is
 	// reported as its own line rather than folded into the error text.

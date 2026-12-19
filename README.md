@@ -58,7 +58,7 @@ shell rc or CI environment.
 > zips (`rnv-linux-amd64.zip`, `rnv-darwin-arm64.zip`, `rnv-windows-amd64.zip`),
 > each containing a binary named `rnv` (or `rnv.exe`). Download, extract,
 > `chmod +x` where applicable, then run as `rnv`. Or use the module proxy:
-> `go install github.com/0xA672/rnv/cmd/rnv@v0.3.0`.
+> `go install github.com/0xA672/rnv/cmd/rnv@v0.3.1`.
 
 Other options:
 
@@ -335,6 +335,63 @@ rnv --format llm --profile results --max-output-bytes 256KiB   # fit a context w
 `rnv wait` defaults to `results`; every other command defaults to `full`, so nothing that
 worked before changes shape. Truncation of a capped report is announced on stderr.
 
+`rnv job <name> --profile results` shows the retained result blocks for one job instead
+of the raw log tail, with the same filtering accounting.
+
+---
+
+## Diagnosing the environment (`rnv doctor`)
+
+`rnv doctor` answers "why is rnv not working?" in one command. It runs before anything
+that would fail on a broken environment, so each problem is a check with a hint rather
+than the command's own error:
+
+```text
+  OK    version     rnv 0.1.1 (go1.27.5 windows/amd64)
+  OK    git         git version 2.43.0
+  OK    repository  owner/project (origin)
+  WARN  token       no token (unauthenticated, 60 requests/hour)
+                    hint: set GH_TOKEN or GITHUB_TOKEN for private repositories and higher limits
+  OK    api         https://api.github.com reachable; 58/60 requests remaining
+  OK    cache       /home/me/.cache/rnv (writable, 3 run(s), 12.4 MiB)
+
+  ready (5 ok, 1 warn)
+```
+
+- Checks: `version`, `git`, `repository` (`--repo` or the checkout's remotes), `token`
+  (source only — never the token), `api` (one free `GET /rate_limit` request: proves
+  reachability and reports the remaining budget), `cache` (a real create/remove probe,
+  not just `stat`).
+- Exit `0` when every hard requirement passes (warnings are advisory), `1` when a check
+  fails; `--format json` emits the checks with `status`/`detail`/`hint` for scripts.
+
+## Shell completion (`rnv completion`)
+
+```bash
+eval "$(rnv completion bash)"
+rnv completion zsh  > "${fpath[1]}/_rnv"
+rnv completion fish > ~/.config/fish/completions/rnv.fish
+rnv completion powershell | Out-String | Invoke-Expression
+```
+
+The script is generated from the live command and flag tables, so a new flag appears in
+completions without a second list to update; a test asserts every command word and flag
+name is present in every shell's script. Without an argument the shell follows `$SHELL`
+(or PowerShell on Windows).
+
+## Quiet and hints
+
+- `--quiet` (wait, show, export) suppresses non-error stderr notes — wait heartbeats,
+  cache-age notices, in-progress hints. Errors and hints still print: quiet is about
+  chatter, not about failing silently.
+- `rnv` on a run that is still executing says so and names `rnv wait`, the command that
+  blocks until it finishes.
+- A "no run matches" failure names `rnv wait`; a rate limit names the reset time and
+  `rnv doctor`; network and authentication failures point at `rnv doctor`.
+- `rnv wait` prints a heartbeat on interactive stderr each poll: elapsed time and the
+  age of the run's last server-side update, so a quiet run and a wedged one look
+  different.
+
 ---
 
 ## Waiting for a run
@@ -566,6 +623,15 @@ The hot paths are streaming scans, and they are built to stay that way:
   staging file rather than marshaled whole.
 - **`cache info` / `cache prune`** answer from the run snapshot when it matches the run
   directories on disk, falling back to a walk otherwise.
+- **Profile rendering reads each log once**: findings and retained result blocks are
+  produced by one fused pass (`inspection.Analyze`) instead of one pass per consumer, so
+  a `--profile results` report reads, gates and classifies a job log exactly once. A
+  parity test pins the fused output byte-for-byte against the separate scans.
+- **Trajectory classification is allocation-free and mostly regexp-free**: the leading
+  verb of a line is a map lookup over a stack buffer (no allocation), and the remaining
+  progress-shape rules are dispatched by the trimmed line's first byte, so an ordinary
+  log line runs no regular expression at all (`BenchmarkIsProgress`: 0 allocs/op; the
+  first-byte sets are derived structurally from each pattern by a test).
 - `go test ./internal/inspection -bench .` exercises these paths.
 
 ---
@@ -686,13 +752,37 @@ switches on one field instead of decoding booleans:
 Operational failures are error returns, not states, and a failure to resolve the
 version is what maps to exit code 5 (network); a failed install keeps exit 1.
 
+### Explicit transition tables (`internal/fsm`)
+
+Several behaviours are transition tables rather than control flow. `internal/fsm`
+is a small generic machine: named states, an event-keyed edge table, a trace hook
+and validation that no declared state is unreachable.
+
+- **Log classifier** (`internal/inspection/profile.go`). States `outside`, `line`,
+  `diagnostic`, `section`; events `open-line`, `open-diagnostic`, `open-section`,
+  `extend`, `end`, `drop`, `close`. The table is the specification: a diagnostic
+  or a section absorbs continuation lines, a blank line ends a block but extends a
+  section, opening a new block never discards the old one, and an impossible move
+  is a returned error instead of a misclassified log. `ProfileStats.Transitions`
+  counts the events so a scan's behaviour is observable, and `--verbose` can print
+  them.
+- **Wait subscription** (`internal/cli/wait.go`). States `resolving`,
+  `awaiting-run`, `awaiting-completion`, `reporting`, `done`; events `no-run`,
+  `run-running`, `run-complete`, `still-running`, `completed`, `reported`. A
+  subscription may only report a terminal run, which is an edge in the table
+  rather than an ordering assumption in a loop. `rnv wait --verbose` traces every
+  transition (`wait: resolving --no-run--> awaiting-run`).
+
+Both tables are validated for reachability at start and have a test that walks
+every legal edge plus the illegal ones.
+
 ### CLI types (`internal/cli`)
 
 Commands, formats and findings scope are named types rather than raw strings:
 
 | Type | Values |
 |---|---|
-| `Command` | `show`, `jobs`, `job`, `logs`, `export`, `cache` |
+| `Command` | `show`, `jobs`, `job`, `logs`, `export`, `wait` (`follow`, `subscribe`), `doctor`, `completion`, `cache`, `help`, `update` |
 | `Format` | `text`, `json`, `llm` |
 | `FindingsScope` | `failed`, `all` |
 

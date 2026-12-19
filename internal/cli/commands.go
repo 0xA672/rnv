@@ -38,7 +38,7 @@ func (a *App) cmdShow(ctx context.Context, opt Options, client *github.Client, s
 		results = res.Jobs
 	}
 	rep := a.buildReportWithProfile(resolved, jobs, results, findings, truncated, blocks, filtering)
-	if !a.jobsCachedAt.IsZero() && opt.Format == FormatText {
+	if !a.jobsCachedAt.IsZero() && opt.Format == FormatText && !a.quiet {
 		age := time.Since(a.jobsCachedAt)
 		if age < 0 {
 			age = 0
@@ -47,6 +47,13 @@ func (a *App) cmdShow(ctx context.Context, opt Options, client *github.Client, s
 		// --refresh decision the hint in fail() points at concrete.
 		a.errorf("rnv: job metadata cached %s ago; --refresh to re-fetch",
 			age.Round(time.Minute))
+	}
+	// A run that is still executing is a different situation from a finished one:
+	// logs may be partial and the conclusion is not final yet. Naming the next
+	// command turns "why is it incomplete?" into one step.
+	if run := resolved.Selection.Run; !run.Complete() && !opt.NoLogs && !a.quiet {
+		a.errorf("rnv: run #%d is still %s; `rnv wait` blocks until it finishes and reports the outcome",
+			runNumberOf(run), statusLabel(run))
 	}
 	if code := a.writeReport(rep, opt); code != ExitOK {
 		return code
@@ -159,7 +166,7 @@ func (a *App) cmdJob(ctx context.Context, opt Options, client *github.Client, st
 	} else if opt.Format == FormatLLM {
 		rep.WriteLLM(a.Stdout)
 	} else {
-		a.printJobDetail(ctx, job, jobReport, res.Jobs[0].Path, opt)
+		a.printJobDetail(ctx, job, jobReport, res.Jobs[0].Path, opt, rep.Diagnostics, filtering[job.ID])
 	}
 
 	if code := a.checkIncomplete(res); code != ExitOK {
@@ -168,7 +175,7 @@ func (a *App) cmdJob(ctx context.Context, opt Options, client *github.Client, st
 	return a.checkConclusion(resolved, selected, opt)
 }
 
-func (a *App) printJobDetail(ctx context.Context, job github.Job, jr report.Job, logPath string, opt Options) {
+func (a *App) printJobDetail(ctx context.Context, job github.Job, jr report.Job, logPath string, opt Options, diags []report.Diagnostic, stats inspection.ProfileStats) {
 	st := report.Style{Color: a.useColor(opt)}
 	printf := func(format string, args ...any) { fmt.Fprintf(a.Stdout, format, args...) }
 
@@ -198,10 +205,48 @@ func (a *App) printJobDetail(ctx context.Context, job github.Job, jr report.Job,
 		}
 	}
 
+	// With a profile selected, the detail view shows the retained result blocks —
+	// the same content the report carries — instead of the raw log tail, and says
+	// what the filter omitted. --profile full keeps the tail.
+	if opt.Profile != "" && opt.Profile != inspection.ProfileFull {
+		printf("\n%s\n", "Results (profile: "+string(opt.Profile)+")")
+		if len(diags) == 0 {
+			printf("  %s\n", st.Dim("none retained"))
+		}
+		const maxLines = 60
+		shown := 0
+		for _, d := range diags {
+			if shown >= maxLines {
+				printf("  %s\n", st.Dim("… more results retained; use `rnv --format llm` or `rnv export`"))
+				break
+			}
+			printf("  %s\n", st.Dim(fmt.Sprintf("line %d (%s)", d.StartLine, d.Kind)))
+			for _, line := range d.Lines {
+				if shown >= maxLines {
+					break
+				}
+				printf("    %s\n", truncateText(reportOneLine(line), 240))
+				shown++
+			}
+			if d.Repeat > 0 && shown < maxLines {
+				printf("    %s\n", st.Dim(fmt.Sprintf("… repeated %d more time(s)", d.Repeat)))
+			}
+		}
+		if note := profileNote(report.OneLine(jr.Name), opt.Profile, stats, logPath); note != "" {
+			printf("  %s\n", st.Dim(note))
+		}
+		return
+	}
+
 	if jr.LogStatus == string(report.LogStatusComplete) || jr.LogStatus == string(report.LogStatusPartial) {
 		a.printLogTail(ctx, logPath, 20)
 	}
 }
+
+// reportOneLine neutralizes control characters in a rendered log line without
+// collapsing its content, so a terminal escape in a CI log cannot repaint the
+// detail view.
+func reportOneLine(s string) string { return report.OneLine(s) }
 
 // printLogTail prints the last n lines of a job log with an explicit label. The
 // tail is read backward in bounded chunks, so a large log costs only its tail.
@@ -281,48 +326,46 @@ func (f *findingsScan) add(res retrieval.JobResult) {
 		if err != nil {
 			return
 		}
+		defer file.Close()
+		if wantBlocks {
+			// One pass produces both the profile blocks and the findings: a log is
+			// read, gated and classified once instead of once per consumer.
+			an, err := inspection.Analyze(f.ctx, file, inspection.AnalysisOptions{
+				Findings:    wantFindings,
+				MaxFindings: 50,
+				Profile: inspection.ProfileOptions{
+					Profile: f.opt.Profile,
+					Keep:    f.opt.KeepRules,
+					Drop:    f.opt.DropRules,
+					MaxLine: inspection.DefaultMaxLineBytes,
+				},
+				MaxLine: inspection.DefaultMaxLineBytes,
+			})
+			if err != nil {
+				// A cancelled or failed scan returns partial results; dropping them
+				// is right because the command is being abandoned or the read failed.
+				return
+			}
+			f.mu.Lock()
+			if len(an.Blocks) > 0 {
+				f.blocks[res.Job.ID] = an.Blocks
+			}
+			// A log with no retained block still filtered something, and the
+			// accounting must say so.
+			f.filtering[res.Job.ID] = an.Stats
+			if len(an.Findings) > 0 {
+				f.out[res.Job.ID] = an.Findings
+			}
+			if an.TruncatedLines > 0 {
+				f.truncated[res.Job.ID] = an.TruncatedLines
+			}
+			f.mu.Unlock()
+			return
+		}
 		var size int64
 		if info, statErr := file.Stat(); statErr == nil {
 			size = info.Size()
 		}
-		if wantBlocks {
-			// The block scan reads the file once from the start; the findings scan
-			// below may use random access, so it re-opens rather than sharing a
-			// file offset between two independent scans.
-			popt := inspection.ProfileOptions{
-				Profile: f.opt.Profile,
-				Keep:    f.opt.KeepRules,
-				Drop:    f.opt.DropRules,
-				MaxLine: inspection.DefaultMaxLineBytes,
-			}
-			blocks, stats, blockErr := inspection.Blocks(f.ctx, file, popt)
-			file.Close()
-			if blockErr == nil && len(blocks) > 0 {
-				f.mu.Lock()
-				f.blocks[res.Job.ID] = blocks
-				f.filtering[res.Job.ID] = stats
-				f.mu.Unlock()
-			}
-			// A log with no retained block still filtered something, and the
-			// accounting must say so.
-			if blockErr == nil && len(blocks) == 0 {
-				f.mu.Lock()
-				f.filtering[res.Job.ID] = stats
-				f.mu.Unlock()
-			}
-			if !wantFindings {
-				return
-			}
-			// Re-open for the findings pass.
-			file, err = os.Open(res.Path)
-			if err != nil {
-				return
-			}
-			if info, statErr := file.Stat(); statErr == nil {
-				size = info.Size()
-			}
-		}
-		defer file.Close()
 		// A large log is scanned in parallel sections using the cached line index;
 		// below the fan-out threshold this is the serial scan. Either way the
 		// findings and the truncation count are the same.

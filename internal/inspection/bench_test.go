@@ -284,3 +284,68 @@ func BenchmarkStreamErrorsNeedleHeavy16MiB(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkIsProgress measures the trajectory classifier alone. It is the hot
+// path of the profile scan on every non-result line, so the property under test
+// is allocations per line (zero) and cost per line.
+func BenchmarkIsProgress(b *testing.B) {
+	lines := [][]byte{
+		[]byte("   Compiling demo v0.1.0"),
+		[]byte("Downloading crates ..."),
+		[]byte("[ 37%] Building CXX object CMakeFiles/x.dir/main.cpp.o"),
+		[]byte("error[E0425]: cannot find value `x` in this scope"),
+		[]byte("an ordinary log line of the sort that dominates a real build log"),
+		[]byte("> Task :compileJava"),
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		for _, line := range lines {
+			if isProgress(line) {
+				_ = i
+			}
+		}
+	}
+}
+
+// BenchmarkProfileResults16MiB measures the results profile over a realistic log,
+// where most lines are dropped as trajectory or other.
+func BenchmarkProfileResults16MiB(b *testing.B) {
+	data := synthLog(16 << 20)
+	b.SetBytes(int64(len(data)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		blocks, stats, err := Blocks(context.Background(), bytes.NewReader(data), ProfileOptions{Profile: ProfileResults, MaxLine: DefaultMaxLineBytes})
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(blocks) == 0 || stats.TotalLines == 0 {
+			b.Fatal("no blocks")
+		}
+	}
+}
+
+// BenchmarkAnalyze16MiB measures the fused pass against the sum of its parts:
+// the alternative is BenchmarkStreamErrors16MiB plus BenchmarkProfileResults16MiB
+// over the same log, which reads and gates every line twice.
+func BenchmarkAnalyze16MiB(b *testing.B) {
+	data := synthLog(16 << 20)
+	b.SetBytes(int64(len(data)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		an, err := Analyze(context.Background(), bytes.NewReader(data), AnalysisOptions{
+			Findings:    true,
+			MaxFindings: 50,
+			Profile:     ProfileOptions{Profile: ProfileResults, MaxLine: DefaultMaxLineBytes},
+			MaxLine:     DefaultMaxLineBytes,
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(an.Findings) == 0 || len(an.Blocks) == 0 {
+			b.Fatal("missing findings or blocks")
+		}
+	}
+}

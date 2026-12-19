@@ -32,10 +32,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/bits"
 	"regexp"
 	"regexp/syntax"
 	"strings"
 	"sync"
+
+	"github.com/0xA672/rnv/internal/fsm"
 )
 
 // Profile selects which classes of a log end up in a rendered artifact.
@@ -151,6 +154,22 @@ type ProfileStats struct {
 	// TruncatedLines counts lines longer than the line limit, which were
 	// retained and classified on a prefix only.
 	TruncatedLines int `json:"truncated_lines"`
+	// Transitions counts classifier events, indexed by event, so the state
+	// machine's behaviour is observable in stats (and comparable between scans)
+	// instead of hidden inside the loop.
+	Transitions [numProfileEvents]int `json:"-"`
+}
+
+// TransitionCounts returns the classifier event counts by name, for diagnostics
+// and for a verbose trace of what the machine did.
+func (s ProfileStats) TransitionCounts() map[string]int {
+	out := make(map[string]int, numProfileEvents-1)
+	for ev := profileEvent(1); ev < numProfileEvents; ev++ {
+		if n := s.Transitions[ev]; n > 0 {
+			out[ev.String()] = n
+		}
+	}
+	return out
 }
 
 // Omitted reports how many scanned lines the profile did not render.
@@ -446,17 +465,40 @@ var progressVerbs = map[string]bool{
 	"unpacking":   true,
 }
 
-// progressNeedles are the shape rules that are not verb-led.
-var progressNeedles = []*regexp.Regexp{
-	regexp.MustCompile(`^\[?\s*\d+%`),         // "[ 37%] Building", "37%|"
-	regexp.MustCompile(`^> (Task|Configure)`), // Gradle
-	regexp.MustCompile(`^go: \w+ `),           // "go: downloading ..."
-	regexp.MustCompile(`^npm (WARN|http|notice)`),
-	regexp.MustCompile(`^Requirement already satisfied`),
-	regexp.MustCompile(`^-- `),       // "-- Entering directory"
-	regexp.MustCompile(`^\[INFO\] `), // Maven build chatter
-	regexp.MustCompile(`^\s*\+ `),    // traced shell command echoes
+// progressShape is one non-verb progress rule plus the set of bytes its pattern
+// can start with once leading spaces are trimmed. The shape set is declared data
+// so a per-line dispatch can skip the regexp for any other first byte; a test
+// derives the possible first bytes from each pattern and fails when the declared
+// set is missing one, so the fast path cannot drift from the rule.
+type progressShape struct {
+	name  string
+	re    *regexp.Regexp
+	first string
 }
+
+var progressShapes = []progressShape{
+	{"percent", regexp.MustCompile(`^\[?\s*\d+%`), "[0123456789"}, // "[ 37%] Building", "37%|"
+	{"gradle-task", regexp.MustCompile(`^> (Task|Configure)`), ">"},
+	{"go-progress", regexp.MustCompile(`^go: \w+ `), "g"}, // "go: downloading ..."
+	{"npm-progress", regexp.MustCompile(`^npm (WARN|http|notice)`), "n"},
+	{"pip-satisfied", regexp.MustCompile(`^Requirement already satisfied`), "R"},
+	{"make-enter", regexp.MustCompile(`^-- `), "-"},       // "-- Entering directory"
+	{"maven-info", regexp.MustCompile(`^\[INFO\] `), "["}, // Maven build chatter
+	{"shell-echo", regexp.MustCompile(`^\s*\+ `), "+"},    // traced shell command echoes
+}
+
+// progressFirst maps a trimmed first byte to the bitmask of shape rules that can
+// match a line starting with it. A zero mask means no shape rule can match and
+// none of the eight regular expressions runs.
+var progressFirst = func() (t [256]uint32) {
+	for i, s := range progressShapes {
+		bit := uint32(1) << uint(i)
+		for j := 0; j < len(s.first); j++ {
+			t[s.first[j]] |= bit
+		}
+	}
+	return t
+}()
 
 // maxProgressToken bounds the first-token lookup: a "line" whose first token is
 // longer than any verb cannot be a progress line, and the slice must not grow
@@ -465,6 +507,10 @@ const maxProgressToken = 24
 
 // isProgress reports whether text is trajectory: a progress verb plus its unit,
 // an ecosystem progress shape, or a percentage line.
+//
+// The hot path is allocation-free and runs no regexp for most lines: the verb
+// lookup is a map index over a stack buffer (Go compiles m[string(buf)] without
+// allocating) and the shape rules are gated by the first byte.
 func isProgress(text []byte) bool {
 	t := bytes.TrimLeft(text, " \t")
 	if len(t) == 0 {
@@ -482,13 +528,18 @@ func isProgress(text []byte) bool {
 		for i := 0; i < n; i++ {
 			token[i] = asciiFold[t[i]]
 		}
-		// A trailing colon is part of the shape ("> Task :") and not of a verb.
 		if progressVerbs[string(token)] {
 			return true
 		}
 	}
-	for _, re := range progressNeedles {
-		if re.Match(t) {
+	mask := progressFirst[t[0]]
+	if mask == 0 {
+		return false
+	}
+	for mask != 0 {
+		i := bits.TrailingZeros32(mask)
+		mask &= mask - 1
+		if progressShapes[i].re.Match(t) {
 			return true
 		}
 	}
@@ -624,17 +675,214 @@ func streamAll(ctx context.Context, r io.Reader, maxLine int, emit func(KeptLine
 	}
 }
 
+// profileState is the classifier's state: which kind of block, if any, is open.
+//
+// The state used to be implied by a boolean plus a shape field, which made the
+// legal moves invisible. Naming it and driving every line through an explicit
+// transition table means an impossible move (dropping a line inside an open
+// section, extending a closed block) is a returned error rather than a silently
+// misclassified log.
+type profileState uint8
+
+const (
+	// stateOutside: no block is open; the line is classified on its own.
+	stateOutside profileState = iota + 1
+	// stateInLine: a self-contained result line is open; it never absorbs a
+	// following line.
+	stateInLine
+	// stateInDiagnostic: a diagnostic block is open and absorbs its indented
+	// continuation lines until a blank line or the next top-level result.
+	stateInDiagnostic
+	// stateInSection: a section block is open and absorbs everything until a
+	// top-level result or EOF.
+	stateInSection
+)
+
+func (s profileState) String() string {
+	switch s {
+	case stateOutside:
+		return "outside"
+	case stateInLine:
+		return "line"
+	case stateInDiagnostic:
+		return "diagnostic"
+	case stateInSection:
+		return "section"
+	}
+	return "unknown"
+}
+
+// profileEvent is what the classifier decided to do with one line.
+type profileEvent uint8
+
+const (
+	// eventOpenLine starts a self-contained result block (a one-line keep rule, a
+	// user keep, or a retained progress line).
+	eventOpenLine profileEvent = iota + 1
+	// eventOpenDiagnostic starts a diagnostic block with its snippet shape.
+	eventOpenDiagnostic
+	// eventOpenSection starts a section block with its captured-output shape.
+	eventOpenSection
+	// eventExtend appends the line to the open block.
+	eventExtend
+	// eventEnd closes the open block and drops the line (a blank separator).
+	eventEnd
+	// eventDrop closes any open block and drops the line.
+	eventDrop
+	// eventClose closes the open block so the state returns to outside without a
+	// line effect. It is the transition for "the block ended because of the line
+	// cap" and for the final EOF close.
+	eventClose
+)
+
+// numProfileEvents is the number of named events plus the unused zero slot; the
+// transition counts in ProfileStats are indexed by event.
+const numProfileEvents = 8
+
+func (e profileEvent) String() string {
+	switch e {
+	case eventOpenLine:
+		return "open-line"
+	case eventOpenDiagnostic:
+		return "open-diagnostic"
+	case eventOpenSection:
+		return "open-section"
+	case eventExtend:
+		return "extend"
+	case eventEnd:
+		return "end"
+	case eventDrop:
+		return "drop"
+	case eventClose:
+		return "close"
+	}
+	return "unknown"
+}
+
+// openEvent maps a keep rule's block shape to the event that opens it.
+func openEvent(shape blockShape) profileEvent {
+	switch shape {
+	case shapeDiagnostic:
+		return eventOpenDiagnostic
+	case shapeSection:
+		return eventOpenSection
+	}
+	return eventOpenLine
+}
+
+// stateFromEvent is the state that an opening event lands in.
+func stateFromEvent(ev profileEvent) profileState {
+	switch ev {
+	case eventOpenDiagnostic:
+		return stateInDiagnostic
+	case eventOpenSection:
+		return stateInSection
+	case eventOpenLine:
+		return stateInLine
+	}
+	return stateOutside
+}
+
+// shapeFromState is the block shape a state implies, for opening a block.
+func shapeFromState(st profileState) blockShape {
+	switch st {
+	case stateInDiagnostic:
+		return shapeDiagnostic
+	case stateInSection:
+		return shapeSection
+	}
+	return shapeLine
+}
+
+// classifierEdges is the entire legal transition table for the classifier, as
+// data. Read it as the specification:
+//
+//   - a result line always opens its block, closing whatever was open (open beats
+//     keep: opening a new block never loses the old one, because closeBlock emits
+//     it first);
+//   - only a diagnostic or a section can absorb a line (extend);
+//   - a blank line ends a diagnostic or a single-line block and is dropped, while
+//     inside a section it is captured output and extends;
+//   - a dropped line never occurs inside an open diagnostic or section unless a
+//     top-level result started a new block, which closes the old one first.
+var classifierEdges = []fsm.Edge[profileState, profileEvent]{
+	// outside: nothing open.
+	{From: stateOutside, Event: eventOpenLine, To: stateInLine},
+	{From: stateOutside, Event: eventOpenDiagnostic, To: stateInDiagnostic},
+	{From: stateOutside, Event: eventOpenSection, To: stateInSection},
+	{From: stateOutside, Event: eventDrop, To: stateOutside},
+
+	// a single-line block: the next line always closes it, then acts on its own.
+	{From: stateInLine, Event: eventOpenLine, To: stateInLine},
+	{From: stateInLine, Event: eventOpenDiagnostic, To: stateInDiagnostic},
+	{From: stateInLine, Event: eventOpenSection, To: stateInSection},
+	{From: stateInLine, Event: eventEnd, To: stateOutside},
+	{From: stateInLine, Event: eventDrop, To: stateOutside},
+	{From: stateInLine, Event: eventClose, To: stateOutside},
+
+	// a diagnostic: absorbs continuations, ends at a blank line, yields to a
+	// top-level result (which may itself be dropped, e.g. a warning under bench).
+	{From: stateInDiagnostic, Event: eventOpenLine, To: stateInLine},
+	{From: stateInDiagnostic, Event: eventOpenDiagnostic, To: stateInDiagnostic},
+	{From: stateInDiagnostic, Event: eventOpenSection, To: stateInSection},
+	{From: stateInDiagnostic, Event: eventExtend, To: stateInDiagnostic},
+	{From: stateInDiagnostic, Event: eventEnd, To: stateOutside},
+	{From: stateInDiagnostic, Event: eventDrop, To: stateOutside},
+	{From: stateInDiagnostic, Event: eventClose, To: stateOutside},
+
+	// a section: absorbs captured output, yields to a top-level result, and is
+	// closed by EOF (or a capped block) rather than by a line event.
+	{From: stateInSection, Event: eventOpenLine, To: stateInLine},
+	{From: stateInSection, Event: eventOpenDiagnostic, To: stateInDiagnostic},
+	{From: stateInSection, Event: eventOpenSection, To: stateInSection},
+	{From: stateInSection, Event: eventExtend, To: stateInSection},
+	{From: stateInSection, Event: eventDrop, To: stateOutside},
+	{From: stateInSection, Event: eventClose, To: stateOutside},
+}
+
+var (
+	classifierMachineOnce sync.Once
+	classifierMachineInit *fsm.Machine[profileState, profileEvent]
+	classifierMachineErr  error
+)
+
+// newClassifierMachine builds the classifier's state machine. Each scan gets its
+// own machine (state is per scan); the validated table is shared, so the build
+// cost is one map allocation per log rather than one per line.
+func newClassifierMachine(trace func(from profileState, ev profileEvent, to profileState)) (*fsm.Machine[profileState, profileEvent], error) {
+	classifierMachineOnce.Do(func() {
+		classifierMachineInit, classifierMachineErr = fsm.New("profile-classifier", stateOutside, classifierEdges)
+		if classifierMachineErr == nil {
+			classifierMachineErr = classifierMachineInit.Validate()
+		}
+	})
+	if classifierMachineErr != nil {
+		return nil, classifierMachineErr
+	}
+	m, err := fsm.New("profile-classifier", stateOutside, classifierEdges)
+	if err != nil {
+		return nil, err
+	}
+	m.SetTrace(trace)
+	return m, nil
+}
+
 // profileScan holds the classification state machine.
 type profileScan struct {
 	opt   ProfileOptions
 	stats ProfileStats
 	emit  func(Block) error
 
-	open  bool
-	kind  BlockKind
-	shape blockShape
-	start int
-	lines []string
+	// state is the explicit open-block state; the block's own data lives in the
+	// fields below it. Every change to state goes through fire(), never an
+	// assignment.
+	state   profileState
+	machine *fsm.Machine[profileState, profileEvent]
+	kind    BlockKind
+	start   int
+	lines   []string
+	// events counts every transition so far; the scan's stats report them.
+	events [numProfileEvents]int
 
 	// pending is the block awaiting emission: one block of lookahead is what
 	// consecutive-duplicate collapsing needs, and it bounds the memory the
@@ -644,14 +892,29 @@ type profileScan struct {
 	warnings int
 }
 
+// decision is what the classifier decided about one line: the event, and for an
+// opening event the block kind.
+type decision struct {
+	event    profileEvent
+	kind     BlockKind
+	progress bool // for eventDrop: whether the line is trajectory
+	capped   bool // for eventDrop: the per-log kept-line cap has been reached
+}
+
 // scanProfile runs the state machine over r, emitting retained blocks to sink.
 func scanProfile(ctx context.Context, r io.Reader, opt ProfileOptions, sink func(Block) error) (ProfileStats, error) {
-	c := &profileScan{opt: opt, emit: sink}
+	c := &profileScan{opt: opt, emit: sink, state: stateOutside}
+	return c.scan(ctx, r)
+}
+
+// scan is the standalone scanner loop. It feeds the same per-line path the fused
+// Analyze loop feeds, so counting and classification cannot differ between them.
+func (c *profileScan) scan(ctx context.Context, r io.Reader) (ProfileStats, error) {
 	if c.opt.MaxLine <= 0 {
 		c.opt.MaxLine = DefaultMaxLineBytes
 	}
 	if err := ctx.Err(); err != nil {
-		return c.stats, err
+		return c.snapshot(), err
 	}
 	sc := newLineScanner(r, c.opt.MaxLine)
 	n := 0
@@ -665,118 +928,196 @@ func scanProfile(ctx context.Context, r io.Reader, opt ProfileOptions, sink func
 			// artifact is not silently empty.
 			_ = c.closeBlock()
 			_ = c.flush()
-			return c.stats, err
+			return c.snapshot(), err
 		}
 		n++
-		c.stats.TotalLines++
-		if truncated {
-			c.stats.TruncatedLines++
-		}
 		if err := ctxDone(ctx, n); err != nil {
 			_ = c.closeBlock()
 			_ = c.flush()
-			return c.stats, err
+			return c.snapshot(), err
 		}
-		if err := c.line(n, text); err != nil {
-			return c.stats, err
+		if err := c.feed(n, text, truncated); err != nil {
+			return c.snapshot(), err
 		}
 	}
-	if err := c.closeBlock(); err != nil {
-		return c.stats, err
+	if err := c.endOfInput(); err != nil {
+		return c.snapshot(), err
 	}
-	if err := c.flush(); err != nil {
-		return c.stats, err
-	}
-	return c.stats, nil
+	return c.snapshot(), nil
 }
 
-// line classifies one source line. The loop re-runs after closing a block so the
-// line that ended one block can start the next without being counted twice.
+// endOfInput closes the block an open state implies (EOF is the section close)
+// and emits the block awaiting emission.
+func (c *profileScan) endOfInput() error {
+	if err := c.closeBlock(); err != nil {
+		return err
+	}
+	if c.state != stateOutside {
+		if _, err := c.fire(eventClose); err != nil {
+			return err
+		}
+	}
+	return c.flush()
+}
+
+// line classifies one source line: decide the event from the current state, fire
+// the transition, then apply its effect. The loop re-runs after a block cap so the
+// line that closed a capped block is classified fresh, without being counted twice.
 func (c *profileScan) line(n int, text []byte) error {
 	for {
-		if c.open {
-			if c.closeBoundary(text) {
-				if err := c.closeBlock(); err != nil {
-					return err
-				}
-				if isBlank(text) {
-					// A blank line ends a diagnostic block and is not itself a
-					// result; it is formatting, not content.
-					c.stats.DroppedOther++
-					return nil
-				}
-				continue
+		wasOpen := c.state != stateOutside
+		d := c.decide(text)
+		if _, err := c.fire(d.event); err != nil {
+			return err
+		}
+		switch d.event {
+		case eventDrop:
+			// The transition already moved the state to outside; the block it
+			// interrupted is emitted first so the retained part is never lost.
+			if err := c.closeOpen(wasOpen); err != nil {
+				return err
 			}
+			switch {
+			case d.capped:
+				c.stats.LinesCapped++
+			case d.progress:
+				c.stats.DroppedProgress++
+			default:
+				c.stats.DroppedOther++
+			}
+			return nil
+		case eventEnd:
+			if err := c.closeOpen(wasOpen); err != nil {
+				return err
+			}
+			// The blank line that ends a block is formatting, not content.
+			c.stats.DroppedOther++
+			return nil
+		case eventExtend:
 			if c.appendLine(n, text) {
 				return nil
 			}
-			// The block hit its line cap: it was closed and the line re-enters
-			// the classifier as a fresh block.
+			// The block hit its line cap and was closed: return to outside through
+			// the table (the fired event said we stayed inside), then reclassify
+			// this line as a fresh one.
+			if _, err := c.fire(eventClose); err != nil {
+				return err
+			}
 			continue
-		}
-
-		if isBlank(text) {
-			c.stats.DroppedOther++
+		case eventOpenLine, eventOpenDiagnostic, eventOpenSection:
+			// Opening a new block never discards the old one: close it first.
+			if err := c.closeOpen(wasOpen); err != nil {
+				return err
+			}
+			c.startBlock(n, d.kind, text)
 			return nil
-		}
-		if r := matchKeep(text); r != nil && c.opt.Profile.retainedBy(r.kind) {
-			c.startBlock(n, r.kind, r.shape, text)
-			return nil
-		}
-		if c.matches(c.opt.Keep, text) {
-			c.startBlock(n, KindKeep, shapeLine, text)
-			return nil
-		}
-		if c.matches(c.opt.Drop, text) {
-			c.stats.DroppedOther++
-			return nil
-		}
-		progress := isProgress(text)
-		if progress && c.opt.Profile.keepsProgress() {
-			c.startBlock(n, KindProgress, shapeLine, text)
-			return nil
-		}
-		if c.opt.Profile.keepsProgress() && !progress {
-			// The progress profile is results plus trajectory; anything else is
-			// neither and is still dropped, so the artifact stays a log of
-			// decisions rather than a copy of the raw stream.
-			c.stats.DroppedOther++
-			return nil
-		}
-		if progress {
-			c.stats.DroppedProgress++
-		} else {
-			c.stats.DroppedOther++
 		}
 		return nil
 	}
 }
 
-// closeBoundary reports whether text ends the open block.
-func (c *profileScan) closeBoundary(text []byte) bool {
-	blank := isBlank(text)
-	if blank {
-		return c.shape != shapeSection
+// closeOpen emits the block open at the start of the transition, if there was
+// one. The state has already moved, so openness is a parameter rather than read
+// back from the new state.
+func (c *profileScan) closeOpen(wasOpen bool) error {
+	if !wasOpen {
+		return nil
 	}
-	switch c.shape {
-	case shapeLine:
-		return true
-	case shapeDiagnostic:
-		if matchKeep(text) == nil {
-			return false
+	return c.closeBlock()
+}
+
+// fire applies one event to the classifier machine and records it.
+func (c *profileScan) fire(ev profileEvent) (profileState, error) {
+	if c.machine == nil {
+		m, err := newClassifierMachine(nil)
+		if err != nil {
+			return c.state, err
 		}
-		return !isContinuation(text)
-	case shapeSection:
-		// A section absorbs captured output, so only a top-level result line
-		// ends it: an indented "error:" inside a failing test's stdout is that
-		// test's output, not a new block. This also gives each top-level
-		// "--- FAIL: TestX" its own block instead of one enormous section.
+		c.machine = m
+		c.machine.SetTrace(func(from profileState, e profileEvent, to profileState) {
+			_ = from
+			_ = e
+			_ = to
+		})
+		// The machine is created in its initial state; a scan always starts there.
+		if c.machine.State() != stateOutside {
+			return c.state, fmt.Errorf("profile classifier machine started in %v", c.machine.State())
+		}
+	}
+	next, err := c.machine.Fire(ev)
+	if err != nil {
+		return c.state, err
+	}
+	c.state = next
+	c.events[ev]++
+	return next, nil
+}
+
+// decide chooses what to do with text given the open state. It is a pure
+// function of state and line (plus the profile options), which is why the
+// transition table above is complete and testable on its own.
+func (c *profileScan) decide(text []byte) decision {
+	switch c.state {
+	case stateInSection:
+		// A section absorbs captured output; only a top-level result line ends it.
+		// An indented "error:" inside a failing test's stdout is that test's
+		// output, not a new block.
 		if !topLevel(text) {
-			return false
+			return decision{event: eventExtend}
 		}
-		return matchKeep(text) != nil
+		return c.classifyOutside(text)
+	case stateInDiagnostic:
+		if isBlank(text) {
+			return decision{event: eventEnd}
+		}
+		// A top-level keep line ends the diagnostic; an indented one is a
+		// continuation of the snippet above it.
+		if r := matchKeep(text); r != nil && !isContinuation(text) {
+			return c.classifyOutside(text)
+		}
+		return decision{event: eventExtend}
+	case stateInLine:
+		if isBlank(text) {
+			return decision{event: eventEnd}
+		}
+		return c.classifyOutside(text)
 	}
-	return false
+	if isBlank(text) {
+		return decision{event: eventDrop}
+	}
+	return c.classifyOutside(text)
+}
+
+// classifyOutside decides a line as if no block were open: which block it opens,
+// or that it is dropped. Opening takes precedence over every drop rule, which is
+// the "keep beats drop" invariant at the decision level.
+func (c *profileScan) classifyOutside(text []byte) decision {
+	// Once the per-log kept-line cap is spent, nothing more is retained: the line
+	// is dropped and any open block closed, which keeps the state honest about
+	// having stopped.
+	if c.maxKept() > 0 && c.stats.KeptLines >= c.maxKept() {
+		return decision{event: eventDrop, capped: true}
+	}
+	if r := matchKeep(text); r != nil && c.opt.Profile.retainedBy(r.kind) {
+		return decision{event: openEvent(r.shape), kind: r.kind}
+	}
+	if c.matches(c.opt.Keep, text) {
+		return decision{event: eventOpenLine, kind: KindKeep}
+	}
+	if c.matches(c.opt.Drop, text) {
+		return decision{event: eventDrop}
+	}
+	progress := isProgress(text)
+	if progress {
+		if c.opt.Profile.keepsProgress() {
+			return decision{event: eventOpenLine, kind: KindProgress}
+		}
+		return decision{event: eventDrop, progress: true}
+	}
+	// The progress profile is results plus trajectory; anything else is neither
+	// and is still dropped, so the artifact stays a log of decisions rather than
+	// a copy of the raw stream.
+	return decision{event: eventDrop}
 }
 
 // topLevel reports whether text starts at column 0, which is how a build tool
@@ -791,7 +1132,7 @@ func topLevel(text []byte) bool {
 func (c *profileScan) appendLine(n int, text []byte) bool {
 	if len(c.lines) >= blockLineCap {
 		c.stats.BlocksCapped++
-		c.closeBlock()
+		_ = c.closeBlock()
 		return false
 	}
 	if c.maxKept() > 0 && c.stats.KeptLines >= c.maxKept() {
@@ -811,16 +1152,10 @@ func (c *profileScan) maxKept() int {
 	return c.opt.MaxKeptLines
 }
 
-// startBlock closes any open block and opens a new one with text.
-func (c *profileScan) startBlock(n int, kind BlockKind, shape blockShape, text []byte) {
-	c.closeBlock()
-	if c.maxKept() > 0 && c.stats.KeptLines >= c.maxKept() {
-		c.stats.LinesCapped++
-		return
-	}
-	c.open = true
+// startBlock opens a new block with text; the caller has already closed the
+// previous one (opening a block never discards an open one).
+func (c *profileScan) startBlock(n int, kind BlockKind, text []byte) {
 	c.kind = kind
-	c.shape = shape
 	c.start = n
 	c.lines = append(c.lines[:0], string(text))
 	c.stats.KeptLines++
@@ -828,13 +1163,11 @@ func (c *profileScan) startBlock(n int, kind BlockKind, shape blockShape, text [
 
 // closeBlock finishes the open block, if any, and offers it to the emitter.
 func (c *profileScan) closeBlock() error {
-	if !c.open {
+	if c.kind == "" {
 		return nil
 	}
 	b := Block{Kind: c.kind, Start: c.start, Lines: c.lines}
-	c.open = false
 	c.kind = ""
-	c.shape = shapeLine
 	c.lines = nil
 	return c.offer(b)
 }

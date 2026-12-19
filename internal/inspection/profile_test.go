@@ -542,3 +542,97 @@ func joinBlocks(blocks []Block) string {
 	}
 	return strings.Join(parts, "\n")
 }
+
+// TestClassifierTransitionTableIsValid walks the declared classifier machine:
+// every state must be reachable from the initial "outside" state, so the table
+// documents transitions that actually exist rather than aspirational edges.
+func TestClassifierTransitionTableIsValid(t *testing.T) {
+	m, err := newClassifierMachine(nil)
+	if err != nil {
+		t.Fatalf("classifier machine: %v", err)
+	}
+	if err := m.Validate(); err != nil {
+		t.Fatalf("classifier table has unreachable states: %v", err)
+	}
+	if m.State() != stateOutside {
+		t.Errorf("initial state = %v, want outside", m.State())
+	}
+	// Every line-firing event must be reachable from the initial state by some
+	// sequence of events, otherwise a scan could hit an undefined transition.
+	for _, ev := range []profileEvent{eventOpenLine, eventOpenDiagnostic, eventOpenSection, eventExtend, eventEnd, eventDrop, eventClose} {
+		if !reachableEvent(t, stateOutside, ev) {
+			t.Errorf("event %v is not reachable from the initial state", ev)
+		}
+	}
+}
+
+// reachableEvent reports whether some sequence of events from the initial state
+// fires want. It walks the declared table breadth-first from stateOutside, so the
+// answer is derived from the table rather than from a parallel list.
+func reachableEvent(t *testing.T, start profileState, want profileEvent) bool {
+	t.Helper()
+	seen := map[profileState]bool{start: true}
+	queue := []profileState{start}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, e := range classifierEdges {
+			if e.From != cur {
+				continue
+			}
+			if e.Event == want {
+				return true
+			}
+			if !seen[e.To] {
+				seen[e.To] = true
+				queue = append(queue, e.To)
+			}
+		}
+	}
+	return false
+}
+
+// TestClassifierTransitionsAreCounted feeds a log that exercises every event and
+// asserts the stats expose what the machine did, so the state machine's work is
+// observable instead of hidden in the loop.
+func TestClassifierTransitionsAreCounted(t *testing.T) {
+	content := strings.Join([]string{
+		"",
+		"   Compiling demo v0.1.0",
+		"error[E0425]: cannot find value `x` in this scope",
+		" --> src/main.rs:2:5",
+		"",
+		"warning: unused variable: `z`",
+		"",
+		"--- FAIL: TestParse (0.01s)",
+		"    parse_test.go:14: unexpected output",
+		"",
+		"test result: FAILED. 0 passed; 1 failed",
+	}, "\n")
+	_, stats, err := Blocks(context.Background(), strings.NewReader(content), ProfileOptions{Profile: ProfileResults})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Line by line: blank → drop; Compiling → drop; error → open-diagnostic;
+	// " -->" → extend; blank → end; warning → open-diagnostic; blank → end;
+	// "--- FAIL" → open-section; captured output → extend; blank inside the
+	// section → extend; "test result:" → open-line; EOF closes the line block.
+	want := map[profileEvent]int{
+		eventDrop:           2,
+		eventOpenDiagnostic: 2,
+		eventOpenSection:    1,
+		eventOpenLine:       1,
+		eventExtend:         3,
+		eventEnd:            2,
+		eventClose:          1,
+	}
+	for ev, n := range want {
+		if got := stats.Transitions[ev]; got != n {
+			t.Errorf("transition %s fired %d time(s), want %d (all: %v)", ev, got, n, stats.TransitionCounts())
+		}
+	}
+	names := stats.TransitionCounts()
+	if names["open-diagnostic"] == 0 || names["drop"] == 0 || names["extend"] == 0 {
+		t.Errorf("named transition counts = %v", names)
+	}
+}

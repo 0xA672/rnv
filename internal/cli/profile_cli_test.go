@@ -323,3 +323,44 @@ func TestProfileFlagAppliesToExport(t *testing.T) {
 		t.Errorf("the verbatim job log was filtered:\n%s", raw)
 	}
 }
+
+// TestJobProfileDiagnostics is the job detail view under a profile: it shows the
+// retained result blocks instead of the raw log tail, and says what was omitted.
+func TestJobProfileDiagnostics(t *testing.T) {
+	e := newEnvWithServer(t, profileServer())
+	code, out, errOut := e.run("job", "build", "--profile", "results")
+	if code != ExitOK {
+		t.Fatalf("exit = %d, stderr = %s", code, errOut)
+	}
+	for _, want := range []string{
+		"Results (profile: results)",
+		"warning: unused variable: `x`",
+		"error: could not compile",
+		"--- FAIL: TestParse",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in the job detail:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "Compiling demo") {
+		t.Errorf("trajectory leaked into the profile job detail:\n%s", out)
+	}
+	if strings.Contains(out, "Log tail") {
+		t.Errorf("profile job detail still prints the raw tail:\n%s", out)
+	}
+	if !strings.Contains(out, "profile results kept") {
+		t.Errorf("job detail does not account for the filter:\n%s", out)
+	}
+
+	// The default profile keeps the established view: raw tail, no results block.
+	code, plain, _ := e.run("job", "build")
+	if code != ExitOK {
+		t.Fatalf("exit = %d", code)
+	}
+	if !strings.Contains(plain, "Log tail") {
+		t.Errorf("default job detail lost the log tail:\n%s", plain)
+	}
+	if strings.Contains(plain, "Results (profile:") {
+		t.Errorf("default job detail grew a results section:\n%s", plain)
+	}
+}

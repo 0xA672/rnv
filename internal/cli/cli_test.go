@@ -101,6 +101,14 @@ func (g *ghServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(v)
 	}
 	switch {
+	case strings.HasSuffix(path, "/rate_limit"):
+		writeJSON(map[string]any{
+			"rate": map[string]any{
+				"limit":     60,
+				"remaining": 58,
+				"reset":     time.Date(2026, 10, 5, 12, 30, 0, 0, time.UTC).Unix(),
+			},
+		})
 	case strings.HasSuffix(path, "/actions/runs"):
 		start, end, per, page := pageWindow(r, len(g.runs))
 		if link := linkHeader(r, page, per, len(g.runs)); link != "" {
@@ -188,6 +196,8 @@ func fakeGitRunner(t *testing.T) func(context.Context, string, ...string) (strin
 	t.Helper()
 	return func(_ context.Context, _ string, args ...string) (string, error) {
 		switch strings.Join(args, " ") {
+		case "--version":
+			return "git version 2.43.0\n", nil
 		case "remote -v":
 			return "origin\thttps://github.com/owner/repo.git (fetch)\norigin\thttps://github.com/owner/repo.git (push)\n", nil
 		case "rev-parse --abbrev-ref HEAD":
@@ -224,19 +234,33 @@ func newTestEnv(t *testing.T) *testEnv {
 // run executes rnv with the base flags and returns exit code, stdout, stderr.
 func (e *testEnv) run(args ...string) (int, string, string) {
 	e.t.Helper()
-	return e.runCtx(context.Background(), args...)
+	return e.runCtxMode(context.Background(), false, args...)
 }
 
 // runCtx is run with a caller-supplied context, which is how the interrupt and
 // deadline behaviours are exercised.
 func (e *testEnv) runCtx(ctx context.Context, args ...string) (int, string, string) {
 	e.t.Helper()
+	return e.runCtxMode(ctx, false, args...)
+}
+
+// runInteractive is run with stderr treated as a terminal, which is the only mode
+// where interactive-only notes (wait heartbeats) appear.
+func (e *testEnv) runInteractive(args ...string) (int, string, string) {
+	e.t.Helper()
+	return e.runCtxMode(context.Background(), true, args...)
+}
+
+// runCtxMode is the shared app setup: injectable git, clock, terminal detection
+// and token source, so a test observes exactly the path a user does.
+func (e *testEnv) runCtxMode(ctx context.Context, terminal bool, args ...string) (int, string, string) {
+	e.t.Helper()
 	full := append([]string{"--base-url", e.srv.URL, "--cache-dir", e.cacheDir, "--no-color"}, args...)
 	var out, errOut bytes.Buffer
 	app := New(&out, &errOut)
 	app.Getwd = func() (string, error) { return e.workDir, nil }
 	app.GitRunner = fakeGitRunner(e.t)
-	app.IsTerminal = func(io.Writer) bool { return false }
+	app.IsTerminal = func(io.Writer) bool { return terminal }
 	app.Now = func() time.Time { return time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC) }
 	app.TokenRunner = func(context.Context, string, ...string) (string, error) {
 		return "", errors.New("gh unavailable")

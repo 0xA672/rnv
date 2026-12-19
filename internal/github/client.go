@@ -393,6 +393,35 @@ func (c *Client) downloadClient() *http.Client {
 	return c.downloadDefault
 }
 
+// RateLimit is the API rate-limit state reported by GET /rate_limit.
+type RateLimit struct {
+	Limit     int
+	Remaining int
+	Reset     time.Time
+}
+
+// RateLimit reports the current core rate-limit budget. The endpoint is free (it
+// does not consume the limit) and works unauthenticated, which makes it the
+// right probe for "is the API reachable and how much budget is left".
+func (c *Client) RateLimit(ctx context.Context) (RateLimit, error) {
+	var wire struct {
+		Rate struct {
+			Limit     int   `json:"limit"`
+			Remaining int   `json:"remaining"`
+			Reset     int64 `json:"reset"`
+		} `json:"rate"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, "/rate_limit", &wire); err != nil {
+		return RateLimit{}, err
+	}
+	var reset time.Time
+	if wire.Rate.Reset > 0 {
+		reset = time.Unix(wire.Rate.Reset, 0).UTC()
+	}
+	return RateLimit{Limit: wire.Rate.Limit, Remaining: wire.Rate.Remaining, Reset: reset}, nil
+}
+
+// repoPath is the API path prefix for a repository.
 func (c *Client) repoPath(repo Repo) string {
 	return "/repos/" + url.PathEscape(repo.Owner) + "/" + url.PathEscape(repo.Name)
 }

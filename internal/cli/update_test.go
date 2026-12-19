@@ -51,7 +51,7 @@ func newUpdateApp(t *testing.T, proxy *httptest.Server, workDir string) (*App, *
 // asserts the proxy version is resolved and reported as available. The check
 // path never runs `go install`, so it is safe end to end.
 func TestUpdateCheckReportsLatest(t *testing.T) {
-	// The embedded Version is 0.3.0, so the proxy must return something newer.
+	// The embedded Version is 0.3.1, so the proxy must return something newer.
 	srv := startProxyLatest(t, "0.4.0")
 	app, out := newUpdateApp(t, srv, t.TempDir())
 	code := app.RunContext(context.Background(), []string{"update", "--check", "--no-color"})
